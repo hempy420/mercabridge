@@ -1,0 +1,61 @@
+# mercabridge: JSON-RPC -> stratum bridge for Mercatura solo mining.
+# Build with GNU make (Linux) or mingw32-make.
+CC      := gcc
+CFLAGS  ?= -O2 -std=gnu11 -Wall -Wextra
+LDLIBS  := -lpthread -lm
+B       := build
+
+.PHONY: all test regtest-e2e dist clean
+
+all: $(B)/mercabridge$(EXE)
+
+$(B):
+	mkdir -p $(B)
+
+# The bridge is CPU-only: raw sockets + threads + the reference MercaHash V2.
+$(B)/mercabridge$(EXE): src/mercabridge.c src/mercahash2.c src/sha3.c src/sha256.c \
+    $(wildcard src/*.h) | $(B)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -o $@ src/mercabridge.c src/mercahash2.c src/sha3.c src/sha256.c $(LDLIBS)
+
+$(B)/bridge_selftest$(EXE): tests/bridge_selftest.c src/mercabridge.c \
+    src/mercahash2.c src/sha3.c src/sha256.c $(wildcard src/*.h) | $(B)
+	$(CC) $(CFLAGS) -O1 -D_GNU_SOURCE -Dmain=bridge_main -o $@ tests/bridge_selftest.c src/mercahash2.c src/sha3.c src/sha256.c $(LDLIBS)
+
+$(B)/powcheck$(EXE): tests/powcheck.c src/mercahash2.c src/sha3.c src/sha256.c \
+    src/mercahash2.h src/sha3.h src/sha256.h | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/powcheck.c src/mercahash2.c src/sha3.c src/sha256.c $(LDLIBS)
+
+$(B)/testminer$(EXE): tests/testminer.c src/mercahash2.c src/sha3.c src/sha256.c \
+    src/mercahash2.h src/sha3.h src/sha256.h | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/testminer.c src/mercahash2.c src/sha3.c src/sha256.c $(LDLIBS)
+
+$(B)/loadtest$(EXE): tests/loadtest.c | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/loadtest.c $(LDLIBS)
+
+# No node needed: C selftest, mock decoder selfcheck, then mock-node e2e
+# (mock node + bridge + CPU test miner) with the tamper tests.
+test: $(B)/bridge_selftest$(EXE) $(B)/mercabridge$(EXE) $(B)/powcheck$(EXE)
+	$(B)/bridge_selftest$(EXE)
+	python3 tests/mock_selfcheck.py
+	./tests/run_mock_e2e.sh
+
+# Real regtest acceptance: needs mercaturad under $(MCA_DL) (default ~/dl/mercatura)
+# or MERCATURAD=/path/to/mercaturad. SKIPs (exit 0) when the binary is absent.
+regtest-e2e:
+	./tests/run_regtest_e2e.sh
+
+# Static x86-64 Linux binary + checksums, tagged mercabridge-<version>.tgz.
+dist: $(B)/mercabridge
+	@V=$$(./$(B)/mercabridge --version | awk '{print $$2}'); \
+	rm -rf $(B)/dist; mkdir -p $(B)/dist/mercabridge-$$V; \
+	cp $(B)/mercabridge $(B)/dist/mercabridge-$$V/mercabridge; \
+	cp contrib/mercabridge.service $(B)/dist/mercabridge-$$V/; \
+	cp README.md $(B)/dist/mercabridge-$$V/; \
+	( cd $(B)/dist/mercabridge-$$V && sha256sum mercabridge mercabridge.service README.md > SHA256SUMS ); \
+	tar czf $(B)/mercabridge-$$V.tgz -C $(B)/dist mercabridge-$$V; \
+	rm -rf $(B)/dist; \
+	( cd $(B) && sha256sum mercabridge-$$V.tgz ); \
+	echo "dist: $(B)/mercabridge-$$V.tgz"
+
+clean:
+	rm -rf $(B)
