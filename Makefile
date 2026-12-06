@@ -70,7 +70,7 @@ dist: $(B)/mercabridge
 	cp contrib/mercabridge.service $(B)/dist/mercabridge-$$V/; \
 	cp README.md CHANGELOG.md $(B)/dist/mercabridge-$$V/; \
 	cp -r docs contrib $(B)/dist/mercabridge-$$V/; \
-	( cd $(B)/dist/mercabridge-$$V && find . -type f | sort | xargs sha256sum > SHA256SUMS ); \
+	( cd $(B)/dist/mercabridge-$$V && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS ); \
 	tar czf $(B)/mercabridge-$$V.tgz -C $(B)/dist mercabridge-$$V; \
 	rm -rf $(B)/dist; \
 	( cd $(B) && sha256sum mercabridge-$$V.tgz ); \
