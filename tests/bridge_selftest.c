@@ -246,11 +246,34 @@ static void test_coinbase_and_block(void)
     }
 }
 
+// Network difficulty is in share-difficulty units: the share target of that difficulty is the block target.
+static void test_netdiff(void)
+{
+    CHECK(fabs(nbits_to_diff(0x1d00ffffu) - 1.0) < 1e-12, "netdiff: 0x1d00ffff is difficulty 1");
+    CHECK(fabs(nbits_to_diff(0x1c00ffffu) - 256.0) < 1e-9, "netdiff: one byte smaller target is 256 times harder");
+    CHECK(nbits_to_diff(0x1d000000u) == 0.0, "netdiff: zero mantissa");
+    static const uint32_t nb[] = { 0x1d11ad7fu, 0x1e0ffff0u, 0x1b0404cbu, 0x1c7fff80u };
+    for (size_t i = 0; i < sizeof nb / sizeof nb[0]; i++) {
+        u256 net, sh;
+        u256_set_compact(nb[i], &net);
+        u256_share_target(nbits_to_diff(nb[i]), &sh);
+        int top = 3;
+        while (top > 0 && net.w[top] == 0) top--;
+        // the two top words (share targets are rounded to 1e-9 of a difficulty: compare to 2e-5)
+        double a = (double)net.w[top] * 18446744073709551616.0 + (top ? (double)net.w[top - 1] : 0.0);
+        double b = (double)sh.w[top] * 18446744073709551616.0 + (top ? (double)sh.w[top - 1] : 0.0);
+        char nm[80];
+        snprintf(nm, sizeof nm, "netdiff: share target at that difficulty = block target (%08x)", nb[i]);
+        CHECK(a > 0 && fabs(a - b) / a < 2e-5, nm);
+    }
+}
+
 int main(void)
 {
     printf("bridge_selftest\n");
     test_bech32();
     test_bip34();
+    test_netdiff();
     test_merkle();
     test_coinbase_and_block();
     printf("%s (%d failure%s)\n", g_fails ? "FAIL" : "PASS", g_fails, g_fails == 1 ? "" : "s");

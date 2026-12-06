@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.4
+
+- **Network difficulty and block estimates were wrong in 0.3.3.** The
+  difficulty was shown as a tiny number, so the screen said "a block about
+  every 0s" and counted every share as an expected block. Fixed: the
+  difficulty is now in the same unit as share difficulty, and the expected
+  block figures are right. The `mca_network_difficulty` metric had the same
+  error and is fixed too. Mining and payouts were not affected.
+- Hashrates in the summary use `kH/s`, as the table does (it was `KH/s`).
+
 ## 0.3.3
 
 - **New console screen.** A summary comes first: your hashrate and share of

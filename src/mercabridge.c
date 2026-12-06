@@ -40,7 +40,7 @@
 #include "u256.h"
 #include "json_mini.h"
 
-#define MB_VER "0.3.3"
+#define MB_VER "0.3.4"
 #define MAXTX 512
 #define TXD_MAX (384 * 1024)
 #define BLK_MAX (8 * 1024 * 1024)
@@ -2082,18 +2082,17 @@ static void close_conn(conn_t *c)
 
 // ---------------------------------------------------------------- job publishing
 
-// Network difficulty from compact bits. target = mant * 256^(exp - 3) (see
-// u256_set_compact); difficulty 1 is nbits 0x207fffff, so
-// d = (0x7fffff / mant) * 256^(2 - exp). 0x207fffff -> 1.0.
+// Network difficulty from compact bits, in the same unit as share difficulty
+// (u256_share_target: difficulty 1 = target 0xffff * 2^208 = 2^32 hashes on
+// average), so a share of difficulty d is d / network difficulty of a block.
+// target = mant * 256^(exp - 3) (see u256_set_compact), so
+// d = (0xffff / mant) * 2^(208 - 8 * (exp - 3)). 0x1d00ffff -> 1.0.
 static double nbits_to_diff(uint32_t nbits)
 {
-    uint32_t exp = nbits >> 24;
+    int exp = (int)(nbits >> 24);
     uint32_t mant = nbits & 0x007fffffu;
     if (mant == 0) return 0.0;
-    double d = 8388607.0 / (double)mant;
-    if (exp < 2)      for (uint32_t i = 2; i > exp; i--) d *= 256.0;
-    else if (exp > 2) for (uint32_t i = exp; i > 2; i--) d /= 256.0;
-    return d;
+    return ldexp(65535.0 / (double)mant, 208 - 8 * (exp - 3));
 }
 
 // Promotes a freshly polled template job to g_cur; the old g_cur becomes g_prev
@@ -2124,7 +2123,7 @@ static time_t g_start = 0;
 // stringifyHashrate (which takes GH/s and formats the same way).
 static void hash_str(double hps, char *out, size_t cap)
 {
-    static const char *U[] = { "", "K", "M", "G", "T", "P", "E", "Z", "Y" };
+    static const char *U[] = { "", "k", "M", "G", "T", "P", "E", "Z", "Y" };
     double g = hps / 1e9;
     double hr;
     int u;

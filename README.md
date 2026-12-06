@@ -198,10 +198,10 @@ The same in technical terms:
 a table with one row per rig and a totals row.
 
 ```
-mercabridge 0.3.3 | up 7h28m41s | height 3280 | 2 rigs online | 60.93 kH/s over 1 h | 2.5% of the network
+mercabridge 0.3.4 | up 7h28m41s | height 3280 | 2 rigs online | 60.93 kH/s over 1 h | 2.5% of the network
 
-Network   2.39 MH/s | difficulty 0.0796 | a block about every 2m23s
-Expected  a block about every 1h33m31s at the 1 h rate | 4.8 expected since the start, 1 found
+Network   2.39 MH/s | difficulty 0.0566 | a block about every 1m41s
+Expected  a block about every 1h6m29s at the 1 h rate | 4.8 expected since the start, 1 found
 Blocks    found 1 | refused by the node 0 | last one 6h7m12s ago by FURBURGER
 
 Rig               kH/s 10m       1h      24h   Accepted  Stale  Invalid  Blocks  Last share   Online
