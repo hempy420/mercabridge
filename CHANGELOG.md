@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+- **Miners no longer dropped after 60 seconds of quiet.** A miner that sends
+  the line ending of a message separately (FKFC Miner 0.7.0 `mercaminer` does)
+  was closed as "stalled" 60 s after its last message, so a rig with a share
+  every few minutes kept reconnecting. A line ending on its own is now ignored.
+
 ## 0.3.1
 
 - **Console tables show the rig name.** A miner that logs in as

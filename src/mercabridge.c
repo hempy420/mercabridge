@@ -40,7 +40,7 @@
 #include "u256.h"
 #include "json_mini.h"
 
-#define MB_VER "0.3.1"
+#define MB_VER "0.3.2"
 #define MAXTX 512
 #define TXD_MAX (384 * 1024)
 #define BLK_MAX (8 * 1024 * 1024)
@@ -2013,7 +2013,10 @@ static int conn_read(conn_t *c)
         i++;
     }
     if (c->rlen > 0 && i == c->rlen) {
-        if (c->partial_since == 0) c->partial_since = time(NULL);
+        // Only whitespace (a line ending sent on its own after a message): nothing is pending.
+        // It used to count as an unfinished message and the miner was closed as stalled 60 s later.
+        c->rlen = 0;
+        c->partial_since = 0;
         return 0;
     }
     if (i > 0) {
