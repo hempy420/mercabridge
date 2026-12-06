@@ -1,0 +1,29 @@
+# mercabridge - Mercatura solo-mining JSON-RPC -> stratum bridge.
+# Install to /etc/systemd/system/mercabridge.service, then:
+#   systemctl daemon-reload && systemctl enable --now mercabridge
+#
+# Edit User, WorkingDirectory and the config path before enabling. The config
+# file holds node credentials and should be mode 600, owned by the run user.
+
+[Unit]
+Description=mercabridge (Mercatura stratum bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mercabridge
+WorkingDirectory=/opt/mercabridge
+ExecStart=/opt/mercabridge/build/mercabridge --config /etc/mercabridge/config.yaml
+Restart=on-failure
+RestartSec=3
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+# The bridge binds a stratum port and an RPC client; no other capabilities needed.
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

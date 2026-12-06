@@ -1,0 +1,30 @@
+# Changelog
+
+## 0.2.0
+
+- **Reactor rewrite**: single `poll()` event loop replaces the one-thread-per-
+  connection design; stratum and Prometheus sockets are non-blocking.
+- **Configuration**: config file + environment + CLI flags
+  (precedence: static < file < env < CLI); `chmod 600` expected.
+- **Multi-worker**: per-worker identity split (label.wallet), variable
+  difficulty, idle/stall timeouts, per-IP connection caps.
+- **Share pipeline**: bounded queue + verifier thread pool; per-job
+  de-duplication; stale (tip-moved) detection; strict `x` / `d=<diff>`
+  password auth.
+- **Coinbase**: multi-output builder (up to 6 payout outputs) with exact
+  integer arithmetic.
+- **Stats**: Hoosat-style per-worker table, Prometheus `/metrics` endpoint.
+- **Tests**: CPU test miner (`tests/testminer.c`) and a mock-node end-to-end
+  script (`tests/run_mock_e2e.sh`), both wired into `make test`.
+
+### Fixes (found via ASan + e2e)
+
+- Job reference count was never initialised (calloc left it 0), allowing an
+  in-flight share to free a live job (heap-use-after-free).
+- RPC URL parser included `:port` in the host, failing address resolution.
+- Listening sockets were left blocking, wedging the reactor's accept-drain.
+
+## 0.1.0
+
+- Initial stand-alone tree: bridge port, reference MercaHash V2, JSON reader,
+  C selftest, mock node, powcheck.
