@@ -45,6 +45,7 @@ settings:
 | `listen`        | `0.0.0.0:3333` | stratum listen address:port            |
 | `prom_port`     | 2114         | Prometheus scrape port (0 disables)       |
 | `init_share_diff` | `0`         | initial share difficulty (0 = derive from network rate) |
+| `dev_fee`       | 0.5          | developer fee, percent of each block reward (0 = off; see below) |
 | `min_share_diff`| 1e-6         | floor for every share difficulty          |
 | `var_diff`      | 1            | server-side variable difficulty           |
 | `extranonce_size` | 4          | extranonce2 bytes, 1..8                   |
@@ -54,6 +55,29 @@ settings:
 
 A `chmod 600` config file is required if it holds node credentials
 (`rpc_user`/`rpc_pass`/`rpc_cookie`), or the bridge refuses to start.
+
+## Developer fee
+
+mercabridge includes a developer fee of **0.5%**, and it is **on by default**.
+
+- What it does: every block found through the bridge pays 99.5% of the block
+  reward to your payout address and 0.5% to the developer's address, as a
+  second output of the same coinbase transaction. Nothing else is charged:
+  shares, hashrate and miners are not touched.
+- How to turn it off: set `dev_fee: 0` in the config file, or
+  `MCA_DEV_FEE=0` in the environment, or start with `--dev-fee 0`. The bridge
+  then pays 100% of every block to your address. Turning it off has no other
+  effect: no features are removed and no nagging is added.
+- How to check it: the bridge logs the fee setting at start
+  (`dev fee: 0.50% ...` or `dev fee: off`), exports it as the
+  `mca_dev_fee_percent` metric, and the split is visible on chain in every
+  block's coinbase transaction. The developer's address is the
+  `DEV_FEE_ADDRESS` constant in `src/mercabridge.c`.
+- If the developer's address cannot be used on your network (for example on
+  regtest or testnet), the fee is switched off automatically.
+
+The fee pays for development and testing. If the bridge is useful to you,
+leaving it on is appreciated.
 
 ## Behaviour
 

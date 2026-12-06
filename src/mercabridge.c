@@ -63,6 +63,7 @@ typedef struct {
     int  show_address;
     double min_share_diff;
     double init_share_diff;  // 0 == min_share_diff
+    double dev_fee;          // percent of each block reward paid to the developer (0 = off)
     double shares_per_min;
     int  var_diff;
     int  en2sz;
@@ -92,6 +93,7 @@ static cfg_t cfg = {
     .show_address   = 0,
     .min_share_diff = 1e-6,
     .init_share_diff= 0,
+    .dev_fee        = 0.5,
     .shares_per_min = 20,
     .var_diff       = 1,
     .en2sz          = 4,
@@ -458,6 +460,15 @@ static job_t *g_prev = NULL;
 static pthread_mutex_t g_joblock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_spk[44];
 static int g_spklen;
+// Developer fee (disclosed in the README): dev_fee percent of every block reward is paid to DEV_FEE_ADDRESS by a
+// second coinbase output. dev_fee: 0 (config), MCA_DEV_FEE=0 or --dev-fee 0 turns it off; nothing else changes.
+#ifndef DEV_FEE_ADDRESS
+#define DEV_FEE_ADDRESS ""
+#endif
+#define DEV_FEE_MAX 5.0
+static uint8_t g_devspk[44];
+static int g_devspklen;      // 0 = no fee output
+static uint32_t g_dev_ppm;   // fee in parts per million of the block reward
 static atomic_ullong g_net_height = 0;
 static double g_net_diff = 0;
 static double g_net_rate = 0;
@@ -532,11 +543,24 @@ static void build_coinbase_parts2(job_t *j, const cbout_t *outs, int nouts, int 
     j->cb2_len = n;
 }
 
-// Single-output production wrapper (the only form the node's miner actually emits).
+// The developer's share of a block reward: floor(value * ppm / 1e6), exact in 64 bits.
+static uint64_t dev_fee_of(uint64_t value, uint32_t ppm)
+{
+    return value / 1000000u * ppm + value % 1000000u * ppm / 1000000u;
+}
+
+// Production wrapper: the whole reward to the payout address, or (dev fee on) the reward minus the
+// fee to the payout address and the fee to the developer. The two values always sum to the reward.
 static void build_coinbase_parts(job_t *j)
 {
-    cbout_t out = { g_spk, g_spklen, j->value };
-    build_coinbase_parts2(j, &out, 1, cfg.en2sz);
+    const uint64_t fee = g_devspklen ? dev_fee_of(j->value, g_dev_ppm) : 0;
+    if (fee == 0) {
+        cbout_t out = { g_spk, g_spklen, j->value };
+        build_coinbase_parts2(j, &out, 1, cfg.en2sz);
+        return;
+    }
+    cbout_t outs[2] = { { g_spk, g_spklen, j->value - fee }, { g_devspk, g_devspklen, fee } };
+    build_coinbase_parts2(j, outs, 2, cfg.en2sz);
 }
 
 // Fill j from a parsed getblocktemplate result. Returns 0 on success.
@@ -2420,6 +2444,9 @@ static void prom_render(char *buf, size_t cap, size_t *outn)
              rs, (unsigned long long)g_rej_other[i].n);
     }
     pthread_mutex_unlock(&g_rejl);
+    PROM("# HELP mca_dev_fee_percent Developer fee, percent of each block reward (0 = off).\n");
+    PROM("# TYPE mca_dev_fee_percent gauge\n");
+    PROM("mca_dev_fee_percent %.2f\n", cfg.dev_fee);
     PROM("\n");
     #undef PROM
 }
@@ -2846,6 +2873,7 @@ static void cfg_set_kv(const char *key, const char *val, const char *path, int l
     else if (!strcmp(key, "show_address"))     cfg.show_address = atoi(val);
     else if (!strcmp(key, "min_share_diff"))   cfg.min_share_diff = strtod(val, NULL);
     else if (!strcmp(key, "init_share_diff"))  cfg.init_share_diff = strtod(val, NULL);
+    else if (!strcmp(key, "dev_fee"))          cfg.dev_fee = strtod(val, NULL);
     else if (!strcmp(key, "shares_per_min"))   cfg.shares_per_min = strtod(val, NULL);
     else if (!strcmp(key, "var_diff"))         cfg.var_diff = atoi(val);
     else if (!strcmp(key, "extranonce_size"))  cfg.en2sz = atoi(val);
@@ -2931,6 +2959,7 @@ static void cfg_apply_env(void)
         "verifier_threads", "share_queue", "poll_timeout", "rpc_url",
         "rpc_cookie_file", "rpc_cookie", "rpc_user", "rpc_pass",
         "payout_address", "log_to_file", "log_dir", "block_dir",
+        "dev_fee",
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
         char en[64];
@@ -2958,6 +2987,8 @@ static void usage(FILE *f)
         "  --log FILE             log file (default <log_dir>/mercabridge.log)\n"
         "  --extranonce-size N    extranonce2 size 1..8 (default 4)\n"
         "  --init-share-diff D    initial share difficulty (default: ~1 share / 3 s at rate)\n"
+        "  --dev-fee P            developer fee, percent of each block reward (default 0.5,\n"
+        "                         0 = off; $MCA_DEV_FEE)\n"
         "  --var-diff 0|1         per-worker variable difficulty (default 1)\n"
         "  --poll-timeout S       long-poll client timeout seconds (default 70)\n"
         "  --version              print version and exit\n",
@@ -2982,6 +3013,7 @@ int main(int argc, char **argv)
     int cli_vardiff = 0;
     int cli_poll = 0;
     double cli_initdiff = 0;
+    double cli_devfee = -1;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -2993,6 +3025,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--log"))        snprintf(cli_log, sizeof cli_log, "%s", i + 1 < argc ? argv[++i] : "");
         else if (!strcmp(a, "--extranonce-size")) cli_en2sz = i + 1 < argc ? atoi(argv[++i]) : 0;
         else if (!strcmp(a, "--init-share-diff")) cli_initdiff = i + 1 < argc ? strtod(argv[++i], NULL) : 0;
+        else if (!strcmp(a, "--dev-fee"))    cli_devfee = i + 1 < argc ? strtod(argv[++i], NULL) : 0;
         else if (!strcmp(a, "--var-diff"))   cli_vardiff = i + 1 < argc ? atoi(argv[++i]) : 0;
         else if (!strcmp(a, "--poll-timeout"))  cli_poll = i + 1 < argc ? atoi(argv[++i]) : 0;
         else if (!strcmp(a, "--version")) {
@@ -3038,6 +3071,7 @@ int main(int argc, char **argv)
     if (cli_vardiff)    cfg.var_diff = cli_vardiff;
     if (cli_poll)       cfg.poll_timeout = cli_poll;
     if (cli_initdiff)   cfg.init_share_diff = cli_initdiff;
+    if (cli_devfee >= 0) cfg.dev_fee = cli_devfee;
 
     if (cfg.en2sz < 1 || cfg.en2sz > EN2_MAX) {
         fprintf(stderr, "extranonce size must be 1..%d\n", EN2_MAX);
@@ -3113,6 +3147,30 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     if (check_address(cfg.payout_address)) return 2;
+
+    // Developer fee: on by default, off with dev_fee 0. A problem with the fee address never stops mining:
+    // the fee is switched off and the whole reward goes to the payout address.
+    {
+        const char *da = getenv("MCA_TEST_DEV_ADDRESS"); // tests only (regtest addresses have another prefix)
+        if (!da || !da[0]) da = DEV_FEE_ADDRESS;
+        if (cfg.dev_fee < 0) cfg.dev_fee = 0;
+        if (cfg.dev_fee > DEV_FEE_MAX) cfg.dev_fee = DEV_FEE_MAX;
+        char dhrp[32];
+        int dver = 0, dprogl = 0;
+        uint8_t dprog[40];
+        if (cfg.dev_fee <= 0) {
+            logf_("dev fee: off (dev_fee 0)");
+        } else if (!da[0] || strncmp(da, cfg.payout_address, strlen(hrp)) != 0 ||
+                   bech32_decode(da, dhrp, sizeof dhrp, &dver, dprog, &dprogl) ||
+                   witness_spk(dver, dprog, dprogl, g_devspk, &g_devspklen)) {
+            g_devspklen = 0;
+            cfg.dev_fee = 0;
+            logf_("dev fee: off (no developer address for this network)");
+        } else {
+            g_dev_ppm = (uint32_t)(cfg.dev_fee * 10000.0 + 0.5);
+            logf_("dev fee: %.2f%% of each block reward goes to the developer (set dev_fee: 0 to turn it off)", cfg.dev_fee);
+        }
+    }
 
     // Initial share difficulty: fixed value, or ~1 share per 60/shares_per_min s.
     if (cfg.init_share_diff <= 0) {

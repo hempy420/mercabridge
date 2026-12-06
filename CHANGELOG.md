@@ -17,6 +17,10 @@
 - **Tests**: CPU test miner (`tests/testminer.c`) and a mock-node end-to-end
   script (`tests/run_mock_e2e.sh`), both wired into `make test`.
 
+- **Developer fee**: 0.5% of each block reward by a second coinbase output, on
+  by default, off with `dev_fee: 0` / `MCA_DEV_FEE=0` / `--dev-fee 0`; disclosed
+  in the README; checked on a real regtest node (`DEVFEE=1 make regtest-e2e`).
+
 ### Fixes (code review)
 
 - Every template gets its own job id (a same-tip refresh reused the id of the

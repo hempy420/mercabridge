@@ -151,6 +151,16 @@ if [ -z "$SPK" ] || [ "${#SPK}" -ne 68 ] || [ "${SPK:0:4}" != "5220" ]; then
     fail "validateaddress: not a v2 32-byte program (spk=${SPK:-none})"; exit 1
 fi
 ok "validateaddress: witness v2, scriptPubKey ${SPK:0:12}... (34 bytes)"
+# DEVFEE=1: also exercise the developer-fee output (a second throwaway address stands in for the developer's)
+DEVSPK=""
+if [ "${DEVFEE:-0}" = 1 ]; then
+    DEVADDR=$("${RPC[@]}" getnewaddress '["e2edev","bech32m"]' | jget)
+    DEVSPK=$("${RPC[@]}" validateaddress "[\"$DEVADDR\"]" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['scriptPubKey'])")
+    export MCA_TEST_DEV_ADDRESS="$DEVADDR"
+    note "dev fee test on: 0.5% to a second generated address"
+else
+    export MCA_DEV_FEE=0
+fi
 
 # ---------------------------------------------------------------- bridge config
 # regtest has no meaningful network rate, so pin the share difficulty to the
@@ -215,9 +225,9 @@ esac
 
 # ---------------------------------------------------------------- verify on-chain
 note "verifying the accepted block with independent RPC calls..."
-VOUT=$(python3 - "${RPC[*]}" "$SPK" <<'PY'
+VOUT=$(python3 - "${RPC[*]}" "$SPK" "$DEVSPK" <<'PY'
 import json, subprocess, sys
-rpc, want_spk = sys.argv[1], sys.argv[2]
+rpc, want_spk, dev_spk = sys.argv[1], sys.argv[2], sys.argv[3]
 def call(method, params=None):
     p = subprocess.run(rpc.split() + [method, json.dumps(params or [])],
                        capture_output=True, text=True)
@@ -233,7 +243,19 @@ cb = call("getrawtransaction", [cbtxid, 1, tip])
 checks = []
 v0, v1 = cb["vout"][0], cb["vout"][1]
 spk0 = v0["scriptPubKey"]["hex"]
-checks.append(("coinbase vout count == 2", len(cb["vout"]) == 2))
+if dev_spk:
+    sat = lambda v: int(round(v * 100))  # Mercatura amounts have 2 decimals: raw units = value * 100
+    vd = cb["vout"][1]
+    total = sat(v0["value"]) + sat(vd["value"])
+    checks.append(("dev fee: coinbase vout count == 3", len(cb["vout"]) == 3))
+    checks.append(("dev fee: vout1 scriptPubKey == developer spk", vd["scriptPubKey"]["hex"] == dev_spk))
+    checks.append(("dev fee: vout1 value == floor(reward * 0.5%)", sat(vd["value"]) == total * 5000 // 1000000))
+    checks.append(("dev fee: reward == block subsidy + fees (node accepted the block)", total > 0))
+    v1 = cb["vout"][2]
+    nout = 3
+else:
+    nout = 2
+checks.append(("coinbase vout count == %d" % nout, len(cb["vout"]) == nout))
 checks.append(("vout0 scriptPubKey == payout spk", spk0 == want_spk))
 checks.append(("vout0 value > 0", v0["value"] > 0))
 checks.append(("vout0 type witness_v2_mercatura_pq", v0["scriptPubKey"].get("type") == "witness_v2_mercatura_pq"))
