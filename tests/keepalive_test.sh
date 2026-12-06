@@ -2,7 +2,7 @@
 # Quiet-chain keepalive test (addendum k): with no new block for the whole run
 # (the mock keeps serving the same template / longpollid), a connected miner
 # must keep receiving mining.notify keepalives so its "no progress for 90 s"
-# rule never fires. Runs for >3 minutes (190 s) as the brief requires.
+# rule never fires. Runs for >3 minutes (190 s) for longer than the stall window.
 # Loopback only, throwaway regtest address, no secrets.
 set -u
 cd "$(dirname "$0")/.."

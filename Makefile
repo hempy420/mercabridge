@@ -5,7 +5,7 @@ CFLAGS  ?= -O2 -std=gnu11 -Wall -Wextra
 LDLIBS  := -lpthread -lm
 B       := build
 
-.PHONY: all test regtest-e2e keepalive loadtest dist clean
+.PHONY: all test regtest-e2e keepalive robustness dialects loadtest dist clean
 
 all: $(B)/mercabridge$(EXE)
 
@@ -48,6 +48,16 @@ regtest-e2e:
 keepalive: build/mercabridge build/powcheck
 	./tests/keepalive_test.sh
 
+# Abuse/robustness: oversize object, non-JSON, bad submit, idle + slow-loris
+# timeouts, per-IP cap. ~2 min, own target (not in 'make test').
+robustness: build/mercabridge build/powcheck
+	./tests/robustness_test.sh
+
+# Dialect replay: kobold / suggest_difficulty / d=<diff> / no-subscribe-params
+# each against a live mock+bridge, verifying real shares. ~4 min.
+dialects: build/mercabridge build/powcheck build/testminer
+	./tests/run_dialect_replay.sh
+
 # 500 fake workers x 1 share/s x 5 min against an ASan bridge.
 loadtest:
 	./tests/run_loadtest.sh
@@ -58,8 +68,9 @@ dist: $(B)/mercabridge
 	rm -rf $(B)/dist; mkdir -p $(B)/dist/mercabridge-$$V; \
 	cp $(B)/mercabridge $(B)/dist/mercabridge-$$V/mercabridge; \
 	cp contrib/mercabridge.service $(B)/dist/mercabridge-$$V/; \
-	cp README.md $(B)/dist/mercabridge-$$V/; \
-	( cd $(B)/dist/mercabridge-$$V && sha256sum mercabridge mercabridge.service README.md > SHA256SUMS ); \
+	cp README.md CHANGELOG.md $(B)/dist/mercabridge-$$V/; \
+	cp -r docs contrib $(B)/dist/mercabridge-$$V/; \
+	( cd $(B)/dist/mercabridge-$$V && find . -type f | sort | xargs sha256sum > SHA256SUMS ); \
 	tar czf $(B)/mercabridge-$$V.tgz -C $(B)/dist mercabridge-$$V; \
 	rm -rf $(B)/dist; \
 	( cd $(B) && sha256sum mercabridge-$$V.tgz ); \

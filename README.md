@@ -14,7 +14,15 @@ Linux (GNU make, gcc) or Windows (mingw32-make):
 
     make            # build/mercabridge
     make test       # selftest + mock decoder selfcheck + mock-node e2e
-    make dist       # static tarball + SHA256SUMS
+    make dist       # static tarball + SHA256SUMS (binary, docs, contrib)
+
+Longer suites (own targets, see `docs/testing.md`):
+
+    make regtest-e2e    # acceptance vs a real mercaturad regtest node
+    make keepalive      # quiet-chain keepalive (>3 min)
+    make robustness     # abuse handling (oversize, non-JSON, idle, slow-loris, per-IP cap)
+    make dialects       # miner dialect replay (kobold / suggest / d=<diff> / no-subscribe-params)
+    make loadtest       # 500 workers x 5 min against an AddressSanitizer bridge
 
 No external dependencies: raw sockets, pthreads, and the bundled reference
 hash.
@@ -24,7 +32,10 @@ hash.
     ./build/mercabridge --config config.yaml
 
 Config precedence: static defaults < config file < environment < CLI flags.
-Key settings:
+A fully commented example lives in `contrib/config.example.yaml` (copy it,
+fill in your node + payout, `chmod 600`). Every key can also be set by
+environment: the key uppercased with an `MCA_` prefix. The most important
+settings:
 
 | key             | default      | meaning                                   |
 |-----------------|--------------|-------------------------------------------|
@@ -33,15 +44,16 @@ Key settings:
 | `payout_address`| -            | coinbase payout address (validated at start) |
 | `listen`        | `0.0.0.0:3333` | stratum listen address:port            |
 | `prom_port`     | 2114         | Prometheus scrape port (0 disables)       |
-| `init_share_diff` | `min_share_diff` | initial share difficulty             |
-| `min_share_diff`| 1e-6         | floor for variable difficulty             |
-| `var_diff`      | 1            | adjust per-worker difficulty by hashrate  |
+| `init_share_diff` | `0`         | initial share difficulty (0 = derive from network rate) |
+| `min_share_diff`| 1e-6         | floor for every share difficulty          |
+| `var_diff`      | 1            | server-side variable difficulty           |
 | `extranonce_size` | 4          | extranonce2 bytes, 1..8                   |
-| `verifier_threads` | 2         | share verification pool size              |
+| `verifier_threads` | 4         | share verification pool size              |
 | `idle_timeout_s`| 300          | drop idle workers after this many seconds |
-| `stall_timeout_s` | 60         | drop workers that stop submitting         |
+| `stall_timeout_s` | 60         | drop workers dribbling a partial object   |
 
-A `chmod 600` config file is expected (it holds node credentials).
+A `chmod 600` config file is required if it holds node credentials
+(`rpc_user`/`rpc_pass`/`rpc_cookie`), or the bridge refuses to start.
 
 ## Behaviour
 
@@ -60,7 +72,26 @@ A `chmod 600` config file is expected (it holds node credentials).
   `mca_*` counters (valid shares, blocks accepted, worker state, reject
   reasons).
 
+## Monitoring
+
+The Prometheus endpoint exposes `mca_*` counters/gauges (valid shares and
+share difficulty, blocks mined/accepted, per-worker state, node block
+rejections, network hashrate/difficulty). See `docs/metrics.md` for the full
+list and ready-made queries. A ready-to-import Grafana dashboard (with
+Prometheus provisioning) is in `contrib/grafana/`, and
+`contrib/docker-compose.yml` runs the Prometheus + Grafana pair for it.
+
+## Docs
+
+- `docs/stratum.md` - MCA-STRATUM protocol support, dialects, timeouts, and
+  spec deviations.
+- `docs/metrics.md` - the full `mca_*` metric reference with PromQL examples.
+- `docs/testing.md` - what each test suite proves and how to run it.
+
 ## Tests
+
+`make test` is the default, node-free gate. See `docs/testing.md` for the full
+matrix (regtest e2e, keepalive, robustness, dialects, loadtest). In short:
 
 - `tests/bridge_selftest.c` - unit tests (hash vectors, coinbase, block
   assembly against a golden block, de-dup, target math).
@@ -69,6 +100,9 @@ A `chmod 600` config file is expected (it holds node credentials).
 - `tests/run_mock_e2e.sh` - full loop: mock node + bridge + CPU test miner;
   asserts an accepted share, a stale resubmit, a node-accepted block,
   Prometheus counters, and clean SIGTERM shutdown.
+- `tests/run_regtest_e2e.sh` - acceptance against a real `mercaturad` regtest
+  node with on-chain verification (`getblock`/`getrawtransaction`/`gettxout`,
+  verbatim resubmit -> `duplicate`). SKIPs when the node binary is absent.
 - `tests/powcheck.c` - small MercaHash V2 verifier used by the mock node.
 
 All tests use invented data only (fake addresses, fake keys, loopback).
