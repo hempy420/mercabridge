@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+First public release.
+
+- **Developer fee**: 0.5% of each block reward, paid by a second coinbase
+  output. On by default; `dev_fee: 0` (config), `MCA_DEV_FEE=0` or
+  `--dev-fee 0` turns it off with no other effect. See the README.
+- **Job ids**: every template gets its own job id (a same-tip refresh reused
+  the id of the job it replaced), and a block found on any job of the current
+  tip is submitted (it was dropped unless the job was the newest one).
+- **Login**: any stratum password is accepted (`d=<diff>` still sets a fixed
+  difficulty), so miners with other default passwords can connect.
+- **Long poll**: a long poll that ends with no new block is no longer logged
+  as a failure and is repeated at once.
+- Third-party notices added.
+
 ## 0.2.0
 
 - **Reactor rewrite**: single `poll()` event loop replaces the one-thread-per-
@@ -16,17 +32,6 @@
 - **Stats**: Hoosat-style per-worker table, Prometheus `/metrics` endpoint.
 - **Tests**: CPU test miner (`tests/testminer.c`) and a mock-node end-to-end
   script (`tests/run_mock_e2e.sh`), both wired into `make test`.
-
-- **Developer fee**: 0.5% of each block reward by a second coinbase output, on
-  by default, off with `dev_fee: 0` / `MCA_DEV_FEE=0` / `--dev-fee 0`; disclosed
-  in the README; checked on a real regtest node (`DEVFEE=1 make regtest-e2e`).
-
-### Fixes (code review)
-
-- Every template gets its own job id (a same-tip refresh reused the id of the
-  job it replaced, so shares for the older template were checked against the
-  newer one), and a block found on any job of the current tip is submitted
-  (it was dropped unless the job was the newest one).
 
 ### Fixes (found via ASan + e2e)
 

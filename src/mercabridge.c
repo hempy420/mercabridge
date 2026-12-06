@@ -6,7 +6,7 @@
 // Protocol ground truth: MCA-STRATUM.md (https://mca.suprnova.cc/downloads/MCA-STRATUM.md);
 // consensus side: Mercatura-Core sources (getblocktemplate, miner, consensus).
 //
-// 0.2.0: stand-alone reactor (no per-connection threads), config file + env + CLI,
+// 0.2.0+: stand-alone reactor (no per-connection threads), config file + env + CLI,
 // multi-worker with variable difficulty, per-job share de-duplication, stale/tip
 // check, multi-output coinbase builder, Hoosat-style stats table + Prometheus.
 //
@@ -40,7 +40,7 @@
 #include "u256.h"
 #include "json_mini.h"
 
-#define MB_VER "0.2.0"
+#define MB_VER "0.3.0"
 #define MAXTX 512
 #define TXD_MAX (384 * 1024)
 #define BLK_MAX (8 * 1024 * 1024)
@@ -463,7 +463,7 @@ static int g_spklen;
 // Developer fee (disclosed in the README): dev_fee percent of every block reward is paid to DEV_FEE_ADDRESS by a
 // second coinbase output. dev_fee: 0 (config), MCA_DEV_FEE=0 or --dev-fee 0 turns it off; nothing else changes.
 #ifndef DEV_FEE_ADDRESS
-#define DEV_FEE_ADDRESS ""
+#define DEV_FEE_ADDRESS "mca1zj995x2fmwp75a8ee4wu5z55su565ddg2wlujartvxnz2htd7lckqsxxsq8"
 #endif
 #define DEV_FEE_MAX 5.0
 static uint8_t g_devspk[44];
