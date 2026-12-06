@@ -203,7 +203,7 @@ static void test_coinbase_and_block(void)
     uint8_t en2[4] = {0xde, 0xad, 0xbe, 0xef};
     uint8_t *blk = NULL;
     size_t blen = 0;
-    int rc = build_block(&j, en1, en2, 1700000123u, 0xdeadbeefu, merkle, &blk, &blen);
+    int rc = build_block(&j, en1, en2, 4, 1700000123u, 0xdeadbeefu, merkle, &blk, &blen);
     CHECK(rc == 0, "build_block succeeds");
     CHECK(blk && blen == strlen(GOLDEN_BLOCK) / 2, "block length 481");
     if (rc == 0 && blk) {
