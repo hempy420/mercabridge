@@ -40,7 +40,7 @@
 #include "u256.h"
 #include "json_mini.h"
 
-#define MB_VER "0.3.0"
+#define MB_VER "0.3.1"
 #define MAXTX 512
 #define TXD_MAX (384 * 1024)
 #define BLK_MAX (8 * 1024 * 1024)
@@ -746,6 +746,18 @@ static void worker_split(const char *user, char *label, size_t lc, char *wallet,
     size_t ll = strlen(user);
     if (ll >= lc) ll = lc - 1;
     memcpy(label, user, ll); label[ll] = 0;
+}
+
+// Name shown in the console tables: the part of the login after the first dot (the rig name of
+// "address.rig"); a login with no dot is shown as it is, shortened in the middle if it is long.
+static const char *worker_show(const char *login, char *out, size_t n)
+{
+    const char *dot = login ? strchr(login, '.') : NULL;
+    const char *s = dot && dot[1] ? dot + 1 : (login && login[0] ? login : "-");
+    size_t l = strlen(s);
+    if (l < n) memcpy(out, s, l + 1);
+    else snprintf(out, n, "%.*s..%s", (int)(n - 7), s, s + l - 4);
+    return out;
 }
 
 static worker_t *worker_get(const char *user)
@@ -2197,7 +2209,7 @@ static void print_stats(void)
                  (unsigned long long)w->invalid);
         uptime_str(now - w->t_start, upt, sizeof upt);
         APPEND(" %-15.15s| %14.14s | %14.14s | %14.14s | %14.14s | %12llu | %11.11s\n",
-               w->label, h1, h2, h3, asc, (unsigned long long)w->blocks, upt);
+               worker_show(w->label, (char[16]){0}, 16), h1, h2, h3, asc, (unsigned long long)w->blocks, upt);
         tr += r; tr1 += r1; tr24 += r24;
         ta += w->acc; tst += w->stale + w->dup; tin += w->invalid; tb += w->blocks;
     }
@@ -2291,8 +2303,8 @@ static void vardiff_stats(void)
         int widx = c->vd_widx < VDW_N ? c->vd_widx : VDW_N - 1;
         double dur = (double)(now - c->vd_t0) / 60.0;
         int shares = (int)atomic_load_explicit(&c->vd_shares, memory_order_relaxed);
-        VAPPEND(" %-14s| %11.6g | %8d | %10.2f | %11d | %9.2f\n",
-                c->worker[0] ? c->worker : "-", c->diff, VDW[widx], dur, shares,
+        VAPPEND(" %-14.14s| %11.6g | %8d | %10.2f | %11d | %9.2f\n",
+                worker_show(c->worker, (char[15]){0}, 15), c->diff, VDW[widx], dur, shares,
                 dur > 0 ? (double)shares / dur : 0.0);
     }
     VAPPEND("\n\n======================================================== mca_bridge_%s ===\n", MB_VER);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- **Console tables show the rig name.** A miner that logs in as
+  `address.rigname` is now listed as `rigname` in both tables (it was the
+  first characters of the address, the same for every rig). A login with no
+  dot is shown as before, shortened in the middle if it is long. Metrics and
+  logs are unchanged (they keep the full login).
+
 ## 0.3.0
 
 First public release.
