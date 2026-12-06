@@ -1,0 +1,15 @@
+# Prometheus config for the mercabridge monitoring example.
+# scrape_interval matches the bridge's 10 s stats cadence; the endpoint is
+# cheap (one render per scrape).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: mercabridge
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - 127.0.0.1:2114   # prom_host:prom_port of mercabridge
+        labels:
+          host: local

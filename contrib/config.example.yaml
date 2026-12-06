@@ -1,0 +1,80 @@
+# mercabridge configuration file (passed with --config FILE).
+#
+# Precedence: static defaults < this file < environment (MCA_<KEY>) < CLI flags.
+# Keys are case-sensitive; unknown keys are logged and ignored.
+#
+# If the file carries RPC credentials (rpc_user/rpc_pass/rpc_cookie) the bridge
+# requires it to be readable only by its owner (mode 0600), or it refuses to
+# start. Run: chmod 600 config.yaml
+#
+# Every key can also be set by environment variable: the key name uppercased
+# with an MCA_ prefix, e.g. rpc_url -> MCA_RPC_URL.
+
+# --- node (required) ---------------------------------------------------------
+# JSON-RPC endpoint of the Mercatura node.
+rpc_url: http://127.0.0.1:4201
+
+# Auth: cookie file (path to the node's .cookie), or user + pass.
+# rpc_cookie: /var/lib/merca/.cookie
+rpc_user: YOUR_RPC_USER
+rpc_pass: YOUR_RPC_PASS
+
+# Payout: a single bech32m (v2) address. All blocks found by any worker pay
+# here. Decoded at startup and cross-checked against the node.
+payout_address: mcrt1zREPLACE_WITH_YOUR_V2_ADDRESS
+
+# --- stratum (worker facing) -------------------------------------------------
+# Workers connect here. host:port; bind to a private interface unless you
+# know what you are doing.
+listen: 0.0.0.0:3333
+
+# Share difficulty. Units: 1.0 = 2^32 hashes (Bitcoin diff 1).
+# min_share_diff is the floor for every difficulty (fixed or vardiff).
+min_share_diff: 1e-6
+# Initial difficulty per worker. 0 = derive from the network rate so each
+# worker produces about shares_per_min shares per minute.
+init_share_diff: 0
+shares_per_min: 20
+# 1 = server-side variable difficulty (windowed ladder, ~5 s evaluation).
+# 0 = fixed at init_share_diff (workers may still pin with suggest_difficulty,
+# the kobold set_difficulty dialect, or the d=<diff> password).
+var_diff: 1
+
+# extranonce2 size in bytes, 1..8.
+extranonce_size: 4
+
+# --- limits and timeouts -----------------------------------------------------
+# Distinct worker labels to track (worker table size).
+max_workers: 1024
+# Connections per source IP (anti-flood).
+max_conns_per_ip: 16
+# Close connections silent (no complete object in/between sends) for this long.
+idle_timeout_s: 300
+# Close connections dribbling a partial object for this long (anti slow-loris).
+stall_timeout_s: 60
+
+# --- verifier ----------------------------------------------------------------
+# Threads hashing shares (the MercaHash V2 cost). Size for your CPU.
+verifier_threads: 4
+# In-flight share queue depth between the event loop and the verifiers.
+share_queue: 8192
+# Seconds to wait for a poll() before housekeeping (stats, vardiff, jobs).
+poll_timeout: 70
+
+# --- prometheus ----------------------------------------------------------------
+# Prometheus endpoint. prom_port: 0 disables it.
+prom_host: 0.0.0.0
+prom_port: 2114
+
+# --- logging -------------------------------------------------------------------
+# Console stats table (1) and per-interval stats log lines (1).
+print_stats: 1
+log_stats: 1
+# Print the full payout address in the startup log (0 = mask it).
+show_address: 0
+# Log directory (default .); log file defaults to <log_dir>/mercabridge.log.
+log_dir: /var/log/mercabridge
+# Optional explicit log file (overrides log_dir for the file only).
+# log_to_file: /var/log/mercabridge/mercabridge.log
+# Rejected block hex is written here (one file per rejected block).
+block_dir: /var/lib/mercabridge/blocks

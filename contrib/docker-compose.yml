@@ -1,0 +1,44 @@
+# Example monitoring stack: prometheus + grafana for mercabridge.
+#
+# mercabridge itself runs natively (it is a single static binary) and serves
+# the metrics endpoint; point prometheus at it and import
+# contrib/grafana/mca_dashboard.json into grafana (it asks for the
+# "Prometheus" data source).
+#
+# Layout (all loopback/private):
+#   mercabridge  ->  prometheus:9090  ->  grafana:3000
+#
+# The compose file runs prometheus and grafana only; the bridge is not
+# containerised here. Modelled on the htn-stratum-bridge monitoring compose
+# (MIT, Copyright (c) 2022 Brandon Smith).
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: mca_prom
+    restart: unless-stopped
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    volumes:
+      - prometheus_data:/prometheus
+      - ./prometheus.internal.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - 127.0.0.1:9090:9090
+
+  grafana:
+    image: grafana/grafana-oss:latest
+    container_name: mca_grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=CHANGE_ME
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/mca_dashboard.json:/var/lib/grafana/dashboards/mca_dashboard.json:ro
+    ports:
+      - 127.0.0.1:3000:3000
+
+volumes:
+  prometheus_data: {}
+  grafana_data: {}

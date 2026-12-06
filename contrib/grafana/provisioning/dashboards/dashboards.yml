@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: mercabridge
+    folder: Mercabridge
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

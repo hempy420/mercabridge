@@ -1,0 +1,16 @@
+Grafana dashboard for mercabridge
+
+mca_dashboard.json is a fresh dashboard for the mercabridge mca_* Prometheus
+metric set (see docs/metrics.md).
+
+The panel layout is adapted from the Grafana dashboard shipped with
+HoosatNetwork/htn-stratum-bridge (misc/grafana-templates/htn_dashboard.json),
+itself based on onemorebsmith/kaspa-stratum-bridge:
+
+  Copyright (c) 2022 Brandon Smith
+  Licensed under the MIT License
+
+Per the MIT license, the above copyright notice and permission notice are
+kept here. All PromQL queries in this file are rewritten for mercabridge; the
+wallet/balance panels from the original have no counterpart in the mercabridge
+metric set and were not ported.
