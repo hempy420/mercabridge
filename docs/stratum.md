@@ -67,7 +67,7 @@ Params: `[ username, password ]`.
 
 - The password must be exactly `x`/`X`, or `d=<number>` (the `d=<diff>` dialect
   pins the worker's share difficulty to `<number>`, floored at
-  `min_share_diff`). Any other password is unauthorized (code 24).
+  `min_share_diff`). Any other password is accepted and ignored.
 - The username is sanitized to `[A-Za-z0-9._-]` (other chars become `_`) and
   used as the worker label. The first `.` segment is treated as a wallet group
   for per-wallet accounting.

@@ -1728,11 +1728,9 @@ static void handle_authorize(conn_t *c, const char *rid, jnode *root)
             }
         }
     }
-    if (!pwok) {
-        werr_add(c->wallet[0] ? c->wallet : "-", "unauthorized");
-        conn_reply_err(c, rid, 24, "unauthorized: bad password");
-        return;
-    }
+    // Any other password (empty, missing, a miner's default) is accepted too: a solo bridge has nothing to
+    // protect with it, and miners send all kinds of defaults. Only a well-formed "d=<number>" sets a fixed difficulty.
+    (void)pwok;
     // Sanitize the username into the worker + wallet fields.
     size_t n = strlen(u->s);
     if (n >= sizeof c->worker) n = sizeof c->worker - 1;
@@ -2634,6 +2632,10 @@ static void *poller_thread(void *arg)
         jnode *root = NULL;
         char *err = NULL;
         if (rpc_call("getblocktemplate", params, &root, &err) < 0) {
+            if (lp && err && strstr(err, "timeout")) { // a long poll that ran out with no new block: ask again at once
+                free(err);
+                continue;
+            }
             logf_("getblocktemplate failed: %s", err);
             free(err);
             free(lp); lp = NULL; // stale longpollid: ask for a fresh one
