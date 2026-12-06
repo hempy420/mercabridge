@@ -98,7 +98,8 @@ With `print_stats` / `log_stats` on, the bridge renders the same data as a
 fixed-width table every stats interval:
 
 ```
-worker name | hashrate | 1h hashrate | 24h hashrate | acc/stl/inv | blocks | uptime
+Rig | <unit> 10m | 1h | 24h | Accepted | Stale | Invalid | Blocks | Last share | Online
 ```
 
-`acc/stl/inv` is accepted / stale / invalid share counts for the worker.
+Above the table is a summary (network hashrate and difficulty, expected and found blocks, last
+block); see "Reading the screen" in the README.

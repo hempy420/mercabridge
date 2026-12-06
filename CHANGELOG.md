@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.3
+
+- **New console screen.** A summary comes first: your hashrate and share of
+  the network, how often the network and you should find a block, how many
+  blocks your shares were expected to find against how many you found, and
+  when and by which rig the last block was found. The rig table has one unit
+  for all rows, separate accepted / stale / invalid columns, the time since
+  each rig's last share, and a `!` on a rig that has gone quiet or sends
+  invalid shares. A rig that stops stays listed for a day. The first hashrate
+  column is the last 10 minutes (it was the average since the rig connected),
+  and the 1 h and 24 h columns average over the time a new rig has been
+  connected. Miners' own dev fee logins are shown in one row.
+- **Decimal points** in hashrates (they were commas).
+- **Network difficulty** is shown. The figure labelled "Mining difficulty"
+  was the bridge's starting share difficulty, not the network's.
+
 ## 0.3.2
 
 - **Miners no longer dropped after 60 seconds of quiet.** A miner that sends

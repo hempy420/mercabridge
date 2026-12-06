@@ -194,23 +194,46 @@ The same in technical terms:
 
 ## Reading the screen
 
-**In plain English:** every ten seconds the bridge prints a table with one
-row per rig and a totals row.
+**In plain English:** every ten seconds the bridge prints a short summary and
+a table with one row per rig and a totals row.
+
+```
+mercabridge 0.3.3 | up 7h28m41s | height 3280 | 2 rigs online | 60.93 kH/s over 1 h | 2.5% of the network
+
+Network   2.39 MH/s | difficulty 0.0796 | a block about every 2m23s
+Expected  a block about every 1h33m31s at the 1 h rate | 4.8 expected since the start, 1 found
+Blocks    found 1 | refused by the node 0 | last one 6h7m12s ago by FURBURGER
+
+Rig               kH/s 10m       1h      24h   Accepted  Stale  Invalid  Blocks  Last share   Online
+Bloweradeon          38.20    37.90    36.10       5403      0        0       0          3s 7h25m54s
+FURBURGER            22.95    23.03    22.80       8676      0        0       1          1s 7h28m39s
+All                  61.15    60.93    58.90      14079      0        0       1
+```
+
+The summary:
+
+| line | what it tells you |
+|---|---|
+| first line | how long the bridge has run, the chain height, rigs online, your hashrate over the last hour and your share of the network |
+| Network | the node's estimate of the whole network's hashrate, the difficulty, and how often the network finds a block |
+| Expected | how often you should find a block at your current speed, and how many your shares were expected to find since the bridge started against how many you found. Finding blocks is luck: a few more or fewer than expected is normal |
+| Blocks | blocks found, blocks the node refused (should be 0), and when and by which rig the last one was found |
+
+The table:
 
 | column | what it tells you |
 |---|---|
-| worker name | the name you gave the rig with `-u` |
-| hashrate / 1h / 24h | the rig's speed now, and averaged over the last hour and day. It is worked out from shares, so it jumps around for the first few minutes |
-| acc / stl / inv | shares accepted / stale (arrived just after a new block: normal in small numbers) / invalid (wrong: should stay at 0) |
-| blocks | blocks this rig has found |
-| uptime | how long the rig has been connected |
+| Rig | the name you gave the rig with `-u` |
+| 10m / 1h / 24h | the rig's speed over the last 10 minutes, hour and day, in the unit named in the heading. It is worked out from shares, so it jumps around for the first few minutes |
+| Accepted / Stale / Invalid | share counts. Stale shares arrived just after a new block: normal in small numbers. Invalid shares are wrong: should stay at 0 |
+| Blocks | blocks this rig has found |
+| Last share | how long since the rig's last share |
+| Online | how long since the rig first connected |
 
-Under the table: the estimated hashrate of the whole network, the current
-height, and how many blocks the node has refused (should be 0).
-
-A rough guide to how often you will find a block: your hashrate divided by
-the network hashrate is your share of all blocks. With 2% of the network you
-find about 1 block in 50.
+A `!` at the end of a row marks a rig that has sent no share for two minutes,
+or one with more than 1% invalid shares. A rig that stops is kept in the table
+for a day. Miners that log in a second time for their own developer fee
+(`devfee-...`) are shown together in one row, `Miner dev fee`.
 
 ## Monitoring
 

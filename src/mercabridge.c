@@ -40,7 +40,7 @@
 #include "u256.h"
 #include "json_mini.h"
 
-#define MB_VER "0.3.2"
+#define MB_VER "0.3.3"
 #define MAXTX 512
 #define TXD_MAX (384 * 1024)
 #define BLK_MAX (8 * 1024 * 1024)
@@ -729,7 +729,8 @@ typedef struct worker_s {
     struct { uint32_t t; double work; } w24[1440];
     uint32_t ip;
     double diff;
-    time_t t_start, last_active;
+    double exp_blk;    // blocks this worker's accepted shares were expected to find (sum of share diff / network diff)
+    time_t t_start, last_active, last_block;
     struct worker_s *next;
 } worker_t;
 
@@ -782,9 +783,13 @@ static void worker_add_share(worker_t *w, double diff)
 {
     if (!w) return;
     time_t now = time(NULL);
+    pthread_mutex_lock(&g_statl);
+    double nd = g_net_diff;
+    pthread_mutex_unlock(&g_statl);
     pthread_mutex_lock(&g_wkl);
     w->acc++;
     w->diff_acc += diff;
+    if (nd > 0 && diff > 0) w->exp_blk += diff < nd ? diff / nd : 1.0;
     w->diff = diff;
     w->last_active = now;
     double work = diff > 0 ? 4294967296.0 * diff : 0;
@@ -1425,6 +1430,7 @@ static void submit_block2(job_t *j, conn_t *c, const uint8_t *en1, const uint8_t
     pthread_mutex_lock(&g_wkl);
     if (c && c->wk) {
         c->wk->blocks++;
+        c->wk->last_block = time(NULL);
         if (accepted) c->wk->accepted++;
     }
     pthread_mutex_unlock(&g_wkl);
@@ -2114,7 +2120,7 @@ static void publish_job(job_t *j)
 
 static time_t g_start = 0;
 
-// H/s with a comma decimal and an SI suffix (input: H/s). Mirrors Hoosat's
+// H/s with an SI suffix (input: H/s). Follows Hoosat's
 // stringifyHashrate (which takes GH/s and formats the same way).
 static void hash_str(double hps, char *out, size_t cap)
 {
@@ -2130,9 +2136,7 @@ static void hash_str(double hps, char *out, size_t cap)
         u = 3;
         while (hr >= 1000.0 && u < 8) { hr /= 1000.0; u++; }
     }
-    snprintf(out, cap, "%0.2f%sH/s", hr, U[u]);
-    char *d = strchr(out, '.');
-    if (d) *d = ',';
+    snprintf(out, cap, "%0.2f %sH/s", hr, U[u]);
 }
 
 // Go time.Duration style: 1h2m3s (leading zero units dropped).
@@ -2183,8 +2187,6 @@ static void print_stats(void)
     char *out = (char *)malloc(capsz);
     if (!out) return;
     size_t n = 0;
-    double tr = 0, tr1 = 0, tr24 = 0;
-    uint64_t ta = 0, tst = 0, tin = 0, tb = 0;
 
     #define APPEND(...) do { \
         if (n < capsz) { \
@@ -2193,80 +2195,124 @@ static void print_stats(void)
         } \
     } while (0)
 
-    APPEND("\n========================================================================================================================\n");
-    APPEND("  worker name   |       hashrate |    1h hashrate |   24h hashrate |    acc/stl/inv |       blocks |      uptime \n");
-    APPEND("------------------------------------------------------------------------------------------------------------------------\n");
+    // Layout: the summary first (what the bridge and the network are doing, what to expect, blocks), then one
+    // row per rig and a totals row. One unit for the whole table, named once in the heading; numbers are
+    // right-aligned with the same decimals down a column; a "!" is printed only where a row needs a look.
+    double net_rate, net_diff;
+    pthread_mutex_lock(&g_statl);
+    net_rate = g_net_rate;
+    net_diff = g_net_diff;
+    pthread_mutex_unlock(&g_statl);
+
+    // pass 1: totals (rigs and the miners' dev fee logins), to choose the unit
+    double t10 = 0, t1 = 0, t24 = 0, f10 = 0, f1 = 0, f24 = 0, exp_blk = 0;
+    uint64_t ta = 0, tst = 0, tin = 0, tb = 0, fa = 0, fst = 0, fin = 0, fb = 0;
+    int nrig = 0, nfee = 0;
+    time_t last_blk = 0, fee_last = 0;
+    char last_who[32] = "";
+    double *r10 = (double *)calloc((size_t)nw + 1, sizeof(double) * 3);
+    if (!r10) { free(out); return; }
+    double *r1 = r10 + nw, *r24 = r10 + 2 * (size_t)nw; // three arrays in one block
     for (int i = 0; i < nw; i++) {
         worker_t *w = wks[i];
-        if (now - w->last_active > 600) continue; // idle too long: off the table
-        double up = (double)(now - w->t_start);
-        double r   = up > 0 ? w->diff_acc * 4294967296.0 / up : 0;  // H/s, all-time
-        double r1  = worker_rate_win(w, nowmin, 60, 3600.0);        // H/s
-        double r24 = worker_rate_win(w, nowmin, 1440, 86400.0);      // H/s
-        char h1[32], h2[32], h3[32], asc[64], upt[64];
-        hash_str(r, h1, sizeof h1);
-        hash_str(r1, h2, sizeof h2);
-        hash_str(r24, h3, sizeof h3);
-        snprintf(asc, sizeof asc, "%llu/%llu/%llu",
-                 (unsigned long long)w->acc, (unsigned long long)(w->stale + w->dup),
-                 (unsigned long long)w->invalid);
-        uptime_str(now - w->t_start, upt, sizeof upt);
-        APPEND(" %-15.15s| %14.14s | %14.14s | %14.14s | %14.14s | %12llu | %11.11s\n",
-               worker_show(w->label, (char[16]){0}, 16), h1, h2, h3, asc, (unsigned long long)w->blocks, upt);
-        tr += r; tr1 += r1; tr24 += r24;
-        ta += w->acc; tst += w->stale + w->dup; tin += w->invalid; tb += w->blocks;
-    }
-    char th1[32], th2[32], th3[32], tasc[64], tupt[64];
-    hash_str(tr, th1, sizeof th1);
-    hash_str(tr1, th2, sizeof th2);
-    hash_str(tr24, th3, sizeof th3);
-    snprintf(tasc, sizeof tasc, "%llu/%llu/%llu", (unsigned long long)ta,
-             (unsigned long long)tst, (unsigned long long)tin);
-    uptime_str(g_start ? now - g_start : 0, tupt, sizeof tupt);
-    APPEND("------------------------------------------------------------------------------------------------------------------------\n");
-    APPEND("                | %14.14s | %14.14s | %14.14s | %14.14s | %12llu | %11.11s\n",
-           th1, th2, th3, tasc, (unsigned long long)tb, tupt);
-    APPEND("------------------------------------------------------------------------------------------------------------------------\n");
-    {
-        char nr[32];
-        pthread_mutex_lock(&g_statl);
-        double net_rate = g_net_rate;
-        pthread_mutex_unlock(&g_statl);
-        hash_str(net_rate, nr, sizeof nr);
-        APPEND(" Est. Network Hashrate: %s\n", nr);
-        APPEND(" Mining difficulty:     %.6f\n", cfg.init_share_diff);
-        APPEND(" Block height:          %llu\n",
-               (unsigned long long)atomic_load_explicit(&g_net_height, memory_order_relaxed));
-        uint64_t rd = 0, ri = 0;
-        char oth[512] = "";
-        {
-            char tmp[128];
-            int first = 1;
-            pthread_mutex_lock(&g_rejl);
-            rd = g_rej_dup; ri = g_rej_inconcl;
-            for (int i = 0; i < 16; i++) {
-                if (!g_rej_other[i].n) continue;
-                int tl = snprintf(tmp, sizeof tmp, "%s", first ? "" : ",");
-                if (tl > 0) {
-                    int rl = snprintf(tmp + tl, sizeof tmp - (size_t)tl, " %.47s=%llu",
-                                      g_rej_other[i].reason,
-                                      (unsigned long long)g_rej_other[i].n);
-                    if (rl < 0) tl = 0;
-                }
-                if (tl > 0 && strlen(oth) + (size_t)tl < sizeof oth - 1)
-                    strncat(oth, tmp, sizeof oth - strlen(oth) - 1);
-                first = 0;
-            }
-            pthread_mutex_unlock(&g_rejl);
+        char nm[32];
+        worker_show(w->label, nm, sizeof nm);
+        double age = (double)(now - w->t_start);
+        if (age < 60) age = 60;
+        r10[i] = worker_rate_win(w, nowmin, 10, age < 600 ? age : 600.0);
+        r1[i] = worker_rate_win(w, nowmin, 60, age < 3600 ? age : 3600.0);
+        r24[i] = worker_rate_win(w, nowmin, 1440, age < 86400 ? age : 86400.0);
+        exp_blk += w->exp_blk;
+        if (w->last_block > last_blk) {
+            last_blk = w->last_block;
+            snprintf(last_who, sizeof last_who, "%s", nm);
         }
-        APPEND(" Node block rejects:    %llu (dup %llu, inconcl %llu%s)\n",
-               (unsigned long long)(rd + ri + 0), (unsigned long long)rd,
-               (unsigned long long)ri, oth[0] ? oth : "");
-        if (cfg.show_address)
-            APPEND(" Payout:                %s\n", cfg.payout_address);
+        if (now - w->last_active > 86400) continue; // gone for a day: off the table
+        if (!strncmp(nm, "devfee-", 7)) {
+            nfee++;
+            f10 += r10[i]; f1 += r1[i]; f24 += r24[i];
+            fa += w->acc; fst += w->stale + w->dup; fin += w->invalid; fb += w->blocks;
+            if (w->last_active > fee_last) fee_last = w->last_active;
+        } else {
+            if (now - w->last_active <= 600) nrig++;
+            t10 += r10[i]; t1 += r1[i]; t24 += r24[i];
+            ta += w->acc; tst += w->stale + w->dup; tin += w->invalid; tb += w->blocks;
+        }
     }
-    APPEND("========================================================================================== mca_bridge_%s ===========\n",
-           MB_VER);
+    double all1 = t1 + f1, top = t10 + f10 > all1 ? t10 + f10 : all1;
+    const char *unit = top >= 1e9 ? "GH/s" : top >= 1e6 ? "MH/s" : top >= 1e3 ? "kH/s" : "H/s";
+    double div = top >= 1e9 ? 1e9 : top >= 1e6 ? 1e6 : top >= 1e3 ? 1e3 : 1.0;
+    char s1[64], s2[64], s3[64];
+
+    // summary
+    uptime_str(g_start ? now - g_start : 0, s1, sizeof s1);
+    hash_str(all1, s2, sizeof s2);
+    APPEND("\nmercabridge %s | up %s | height %llu | %d rig%s online | %s over 1 h", MB_VER, s1,
+           (unsigned long long)atomic_load_explicit(&g_net_height, memory_order_relaxed), nrig, nrig == 1 ? "" : "s", s2);
+    if (net_rate > 0) APPEND(" | %.1f%% of the network", 100.0 * all1 / net_rate);
+    APPEND("\n\n");
+    hash_str(net_rate, s1, sizeof s1);
+    APPEND("Network   %s | difficulty %.6g", s1, net_diff);
+    if (net_rate > 0 && net_diff > 0) {
+        uptime_str((time_t)(net_diff * 4294967296.0 / net_rate), s2, sizeof s2);
+        APPEND(" | a block about every %s", s2);
+    }
+    APPEND("\n");
+    if (all1 > 0 && net_diff > 0) {
+        uptime_str((time_t)(net_diff * 4294967296.0 / all1), s2, sizeof s2);
+        APPEND("Expected  a block about every %s at the 1 h rate | %.1f expected since the start, %llu found\n", s2, exp_blk,
+               (unsigned long long)(tb + fb));
+    } else {
+        APPEND("Expected  no estimate yet (no shares in the last hour)\n");
+    }
+    {
+        uint64_t rd = 0, ri = 0, ro = 0;
+        char oth[512] = "";
+        pthread_mutex_lock(&g_rejl);
+        rd = g_rej_dup; ri = g_rej_inconcl;
+        for (int i = 0; i < 16; i++) {
+            if (!g_rej_other[i].n) continue;
+            ro += g_rej_other[i].n;
+            size_t ol = strlen(oth);
+            snprintf(oth + ol, sizeof oth - ol, ", %.47s %llu", g_rej_other[i].reason, (unsigned long long)g_rej_other[i].n);
+        }
+        pthread_mutex_unlock(&g_rejl);
+        APPEND("Blocks    found %llu | refused by the node %llu", (unsigned long long)(tb + fb), (unsigned long long)(rd + ri + ro));
+        if (rd + ri + ro) APPEND(" (duplicate %llu, inconclusive %llu%s)  !", (unsigned long long)rd, (unsigned long long)ri, oth);
+        if (last_blk) {
+            uptime_str(now - last_blk, s2, sizeof s2);
+            APPEND(" | last one %s ago by %s", s2, last_who);
+        }
+        APPEND("\n");
+        if (cfg.show_address) APPEND("Payout    %s\n", cfg.payout_address);
+    }
+
+    // rigs
+    snprintf(s1, sizeof s1, "%s 10m", unit);
+    APPEND("\n%-16s%10s%9s%9s%11s%7s%9s%8s%12s%9s\n", "Rig", s1, "1h", "24h", "Accepted", "Stale", "Invalid", "Blocks",
+           "Last share", "Online");
+    for (int i = 0; i < nw; i++) {
+        worker_t *w = wks[i];
+        char nm[32];
+        worker_show(w->label, nm, sizeof nm);
+        if (now - w->last_active > 86400 || !strncmp(nm, "devfee-", 7)) continue;
+        uptime_str(now - w->last_active, s2, sizeof s2);
+        uptime_str(now - w->t_start, s3, sizeof s3);
+        int quiet = now - w->last_active > 120, bad = w->invalid * 100 > w->acc + w->invalid;
+        APPEND("%-16.16s%10.2f%9.2f%9.2f%11llu%7llu%9llu%8llu%12s%9s%s\n", nm, r10[i] / div, r1[i] / div, r24[i] / div,
+               (unsigned long long)w->acc, (unsigned long long)(w->stale + w->dup), (unsigned long long)w->invalid,
+               (unsigned long long)w->blocks, s2, s3, quiet ? "  ! no shares" : bad ? "  ! invalid shares" : "");
+    }
+    if (nfee) {
+        uptime_str(now - fee_last, s2, sizeof s2);
+        APPEND("%-16.16s%10.2f%9.2f%9.2f%11llu%7llu%9llu%8llu%12s%9s%s\n", "Miner dev fee", f10 / div, f1 / div, f24 / div,
+               (unsigned long long)fa, (unsigned long long)fst, (unsigned long long)fin, (unsigned long long)fb, s2, "",
+               fin * 100 > fa + fin ? "  ! invalid shares" : "");
+    }
+    APPEND("%-16.16s%10.2f%9.2f%9.2f%11llu%7llu%9llu%8llu\n", "All", (t10 + f10) / div, (t1 + f1) / div, (t24 + f24) / div,
+           (unsigned long long)(ta + fa), (unsigned long long)(tst + fst), (unsigned long long)(tin + fin),
+           (unsigned long long)(tb + fb));
+    free(r10);
 
     if (cfg.print_stats) {
         fputs(out, stdout);
