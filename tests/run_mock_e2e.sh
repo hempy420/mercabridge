@@ -40,7 +40,7 @@ cleanup() {
 trap cleanup EXIT
 
 say "building"
-make -s "$B/mercabridge" "$B/powcheck" "$B/testminer" || { say "build failed"; exit 1; }
+make -s build/mercabridge build/powcheck build/testminer || { say "build failed"; exit 1; }
 
 # --- start mock node ----------------------------------------------------------
 say "starting mock node on 127.0.0.1:$MPORT"

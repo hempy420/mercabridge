@@ -5,7 +5,7 @@ CFLAGS  ?= -O2 -std=gnu11 -Wall -Wextra
 LDLIBS  := -lpthread -lm
 B       := build
 
-.PHONY: all test regtest-e2e dist clean
+.PHONY: all test regtest-e2e keepalive loadtest dist clean
 
 all: $(B)/mercabridge$(EXE)
 
@@ -43,6 +43,14 @@ test: $(B)/bridge_selftest$(EXE) $(B)/mercabridge$(EXE) $(B)/powcheck$(EXE)
 # or MERCATURAD=/path/to/mercaturad. SKIPs (exit 0) when the binary is absent.
 regtest-e2e:
 	./tests/run_regtest_e2e.sh
+
+# Quiet-chain keepalive (addendum k): >3 min, own target (not in 'make test').
+keepalive: build/mercabridge build/powcheck
+	./tests/keepalive_test.sh
+
+# 500 fake workers x 1 share/s x 5 min against an ASan bridge.
+loadtest:
+	./tests/run_loadtest.sh
 
 # Static x86-64 Linux binary + checksums, tagged mercabridge-<version>.tgz.
 dist: $(B)/mercabridge
