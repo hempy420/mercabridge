@@ -100,6 +100,20 @@ sends random `en2`/`nonce` values, so at the pinned 3e-7 share difficulty the
 overwhelming majority of shares are rejected as invalid (code 23); the load is
 connection, verification-queue and error-handling throughput, not CPU mining.
 
+### Sanitizer coverage
+
+- AddressSanitizer + LeakSanitizer: the loadtest runs the bridge under ASan
+  (500 connections, ~30k share submits, 5 minutes, clean SIGTERM) with no
+  errors and no leaks. The same ASan build also passes the unit selftest and
+  the full mock e2e (real MercaHash mining, block acceptance, resubmit
+  handled as stale/duplicate).
+- ThreadSanitizer: could not be completed in the build environment. The TSan
+  runtime aborts at startup with "unexpected memory mapping" for **any**
+  program compiled with `-fsanitize=thread` (including a one-line `main`), a
+  known incompatibility between that kernel/ASLR configuration and the TSan
+  shadow-memory layout. This is an environment limitation, not a bridge
+  defect; the bridge was not race-checked here.
+
 ## Notes and honesty
 
 - The mock node (`tests/mocknode.py`) is a test stub, not a Mercatura
@@ -122,3 +136,6 @@ connection, verification-queue and error-handling throughput, not CPU mining.
 - All suites bind to 127.0.0.1 only and use throwaway credentials
   (`e2euser`/`e2epass`) or a freshly generated regtest address. Nothing in the
   test data is real.
+
+**MAINNET ACCEPTANCE (to be filled in by the owner):** not yet verified —
+mainnet acceptance is being tested separately. Result: ____________________
