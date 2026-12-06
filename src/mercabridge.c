@@ -3172,7 +3172,7 @@ int main(int argc, char **argv)
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     { long fl = fcntl(lfd, F_GETFL, 0); if (fl >= 0) fcntl(lfd, F_SETFL, fl | O_NONBLOCK); }
-    if (bind(lfd, (struct sockaddr *)&la, sizeof la) < 0 || listen(lfd, 16) < 0) {
+    if (bind(lfd, (struct sockaddr *)&la, sizeof la) < 0 || listen(lfd, 512) < 0) {
         logf_("bind %s:%d failed: %s", lhost, lport, strerror(errno));
         return 1;
     }
