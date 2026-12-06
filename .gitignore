@@ -1,2 +1,5 @@
 build/
 *.tgz
+mercabridge.log
+blocks/
+__pycache__/
