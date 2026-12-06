@@ -17,6 +17,13 @@
 - **Tests**: CPU test miner (`tests/testminer.c`) and a mock-node end-to-end
   script (`tests/run_mock_e2e.sh`), both wired into `make test`.
 
+### Fixes (code review)
+
+- Every template gets its own job id (a same-tip refresh reused the id of the
+  job it replaced, so shares for the older template were checked against the
+  newer one), and a block found on any job of the current tip is submitted
+  (it was dropped unless the job was the newest one).
+
 ### Fixes (found via ASan + e2e)
 
 - Job reference count was never initialised (calloc left it 0), allowing an

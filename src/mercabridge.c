@@ -1554,7 +1554,7 @@ static void verify_one(item_t *it, uint8_t *pad)
     if (u256_leq_bytes(digest, j->net_target)) {
         int submit = 0;
         pthread_mutex_lock(&g_joblock);
-        if (j == g_cur) submit = 1;
+        if (g_cur && memcmp(j->prev, g_cur->prev, 32) == 0) submit = 1; // any job on the current tip is still a valid block
         pthread_mutex_unlock(&g_joblock);
         if (submit)
             submit_block2(j, c, it->en1, it->en2, it->en2sz, it->ntime, it->nonce, merkle);
@@ -2673,10 +2673,11 @@ static void *poller_thread(void *arg)
             }
             if (tpl_to_job(tpl, j) == 0) {
                 j->refcnt = 1; // ownership ref held by g_cur once published
-                j->seq = 1;
+                static uint64_t jobseq; // a new id for every template: a same-tip refresh must not reuse the id of the job it replaces
+                j->seq = ++jobseq;
                 uint8_t h[80];
                 memcpy(h, j->prev, 32);
-                put_le64(h + 32, 1);
+                put_le64(h + 32, j->seq);
                 uint8_t digest[32];
                 sha256d(h, 40, digest);
                 bin2hex(digest, 8, j->id); // 16 hex chars + NUL
