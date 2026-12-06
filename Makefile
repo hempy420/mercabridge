@@ -44,7 +44,7 @@ test: $(B)/bridge_selftest$(EXE) $(B)/mercabridge$(EXE) $(B)/powcheck$(EXE)
 regtest-e2e:
 	./tests/run_regtest_e2e.sh
 
-# Quiet-chain keepalive (addendum k): >3 min, own target (not in 'make test').
+# Quiet-chain keepalive: >3 min, own target (not in 'make test').
 keepalive: build/mercabridge build/powcheck
 	./tests/keepalive_test.sh
 
@@ -68,7 +68,7 @@ dist: $(B)/mercabridge
 	rm -rf $(B)/dist; mkdir -p $(B)/dist/mercabridge-$$V; \
 	cp $(B)/mercabridge $(B)/dist/mercabridge-$$V/mercabridge; \
 	cp contrib/mercabridge.service $(B)/dist/mercabridge-$$V/; \
-	cp README.md CHANGELOG.md $(B)/dist/mercabridge-$$V/; \
+	cp README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md $(B)/dist/mercabridge-$$V/; \
 	cp -r docs contrib $(B)/dist/mercabridge-$$V/; \
 	( cd $(B)/dist/mercabridge-$$V && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS ); \
 	tar czf $(B)/mercabridge-$$V.tgz -C $(B)/dist mercabridge-$$V; \

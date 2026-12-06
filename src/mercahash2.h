@@ -1,5 +1,5 @@
 // MercaHash V2 CPU reference (mainnet algorithm, live since 1 Dec 2026).
-// C11 port of ~/work/merca/src/crypto/mercahash_v2.cpp (mechanical transform of the
+// C11 port of Mercatura Core src/crypto/mercahash_v2.cpp (mechanical transform of the
 // verified V1 engine). 16 MiB scratchpad, 262,144 x 64 B lines, 16,384 mix steps.
 // SPDX-License-Identifier: MIT
 #ifndef MERCA2_H

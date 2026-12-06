@@ -1,5 +1,5 @@
 // One-shot SHA3 (SHA3-256 / SHA3-512) over a contiguous byte buffer.
-// Ported from ~/work/merca/src/crypto/sha3.{h,cpp} (Bitcoin Core / tiny_sha3 KeccakF).
+// Ported from Mercatura Core src/crypto/sha3.{h,cpp} (Bitcoin Core / tiny_sha3 KeccakF).
 // SPDX-License-Identifier: MIT
 #ifndef MERCA_SHA3_H
 #define MERCA_SHA3_H

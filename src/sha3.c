@@ -1,5 +1,5 @@
 // One-shot SHA3 (SHA3-256 / SHA3-512). KeccakF1600 ported verbatim from
-// ~/work/merca/src/crypto/sha3.cpp (Bitcoin Core / tiny_sha3).
+// Mercatura Core src/crypto/sha3.cpp (Bitcoin Core / tiny_sha3).
 // SPDX-License-Identifier: MIT
 #include "sha3.h"
 #include <string.h>
