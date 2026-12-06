@@ -78,3 +78,8 @@ log_dir: /var/log/mercabridge
 # log_to_file: /var/log/mercabridge/mercabridge.log
 # Rejected block hex is written here (one file per rejected block).
 block_dir: /var/lib/mercabridge/blocks
+
+# --- developer fee -----------------------------------------------------------
+# In plain English: by default 0.5% of each block you find goes to the
+# developer and 99.5% to you. Set this to 0 to keep 100%; nothing else changes.
+dev_fee: 0.5

@@ -1,20 +1,83 @@
 # mercabridge
 
-A JSON-RPC to stratum bridge for **Mercatura** solo mining. It long-polls
-`getblocktemplate` from a Mercatura node, builds the coinbase / merkle /
-witness-commitment for each job, serves MCA-STRATUM workers, verifies shares
-with the reference MercaHash V2, and submits blocks on a network-target hit.
+**In plain English:** mercabridge lets you mine Mercatura (MCA) on your own,
+without a pool. You run a Mercatura node, you run this small program next to
+it, and you point your mining rigs at the program. When one of your rigs finds
+a block, the whole block reward goes to your own address.
 
-Protocol ground truth: `MCA-STRATUM.md`
+It sits between two things that cannot talk to each other directly:
+
+    your mining rigs  <-- stratum -->  mercabridge  <-- RPC -->  your Mercatura node
+
+Miners speak a language called "stratum". The node speaks a different one
+(JSON-RPC). mercabridge translates between them, hands out work to every rig,
+checks what they send back, and passes any block they find to the node.
+
+Technical summary: a JSON-RPC to stratum bridge for Mercatura solo mining. It
+long-polls `getblocktemplate` from a Mercatura node, builds the coinbase /
+merkle / witness-commitment for each job, serves MCA-STRATUM workers, verifies
+shares with the reference MercaHash V2, and submits blocks on a network-target
+hit. Protocol ground truth: `MCA-STRATUM.md`
 (https://mca.suprnova.cc/downloads/MCA-STRATUM.md).
+
+## Is this for me?
+
+**In plain English:** solo mining means you only get paid when *your own*
+rigs find a block, and then you get all of it. A pool pays you small amounts
+often; solo pays nothing for a while and then a whole block. Over a long time
+the two come out about the same, but solo is far more up and down. It makes
+the most sense when your hashrate is a noticeable part of the whole network.
+
+You need:
+
+- A Linux machine (or container) that runs a fully synced Mercatura node.
+- A Mercatura address of your own to be paid to.
+- One or more miners that can mine MCA over stratum.
+
+## Quick start
+
+**In plain English:** five steps, about ten minutes if your node is already
+running.
+
+1. **Download** the latest `mercabridge-<version>-linux-x64.tgz` from the
+   [Releases page](https://github.com/hempy420/mercabridge/releases) and
+   unpack it: `tar -xzf mercabridge-<version>-linux-x64.tgz`
+2. **Copy the example settings file** and open it in an editor:
+   `cp contrib/config.example.yaml config.yaml`
+3. **Fill in three things** in `config.yaml`:
+   - `rpc_url`: where your node listens for RPC, for example
+     `http://127.0.0.1:<your node's RPC port>`
+   - how to log in to the node: either `rpc_cookie` (the path of the node's
+     `.cookie` file) or `rpc_user` and `rpc_pass`
+   - `payout_address`: your own MCA address
+4. **Protect the file and start the bridge:**
+
+       chmod 600 config.yaml
+       ./mercabridge --config config.yaml
+
+   You should see `address check ok` and then `stratum listening on ...`.
+5. **Point your miner at it.** Use the bridge machine's IP address and port
+   3333 as the pool, and any name you like as the user or worker name. For
+   example:
+
+       mercaminer -o 192.168.1.50:3333 -u solo.rig1
+
+   The password can be anything. Within a few minutes the rig appears in the
+   bridge's table with a hashrate and accepted shares.
+
+If something does not work, see [Troubleshooting](#troubleshooting).
 
 ## Build
 
-Linux (GNU make, gcc) or Windows (mingw32-make):
+**In plain English:** you only need this section if you want to compile the
+program yourself instead of downloading it. It needs nothing installed beyond
+a C compiler and `make`.
+
+Linux (GNU make, gcc):
 
     make            # build/mercabridge
     make test       # selftest + mock decoder selfcheck + mock-node e2e
-    make dist       # static tarball + SHA256SUMS (binary, docs, contrib)
+    make dist       # tarball + SHA256SUMS (binary, docs, contrib)
 
 Longer suites (own targets, see `docs/testing.md`):
 
@@ -25,9 +88,14 @@ Longer suites (own targets, see `docs/testing.md`):
     make loadtest       # 500 workers x 5 min against an AddressSanitizer bridge
 
 No external dependencies: raw sockets, pthreads, and the bundled reference
-hash.
+hash. Linux only for now.
 
 ## Run
+
+**In plain English:** the bridge reads its settings from a file. The only
+things you must set are how to reach your node and which address gets paid.
+Everything else has a sensible default, so you can ignore the rest of the
+table until you want to change something.
 
     ./build/mercabridge --config config.yaml
 
@@ -39,24 +107,36 @@ settings:
 
 | key             | default      | meaning                                   |
 |-----------------|--------------|-------------------------------------------|
-| `rpc_url`       | -            | node JSON-RPC URL (http)                  |
-| `rpc_user`/`rpc_pass` or `rpc_cookie` | - | node credentials     |
-| `payout_address`| -            | coinbase payout address (validated at start) |
-| `listen`        | `0.0.0.0:3333` | stratum listen address:port            |
-| `prom_port`     | 2114         | Prometheus scrape port (0 disables)       |
-| `init_share_diff` | `0`         | initial share difficulty (0 = derive from network rate) |
+| `rpc_url`       | -            | where your node listens (http URL)        |
+| `rpc_user`/`rpc_pass` or `rpc_cookie` | - | how the bridge logs in to the node |
+| `payout_address`| -            | your address; every block pays here (checked at start) |
+| `listen`        | `0.0.0.0:3333` | address and port your miners connect to |
+| `prom_port`     | 2114         | port for the statistics endpoint (0 turns it off) |
+| `init_share_diff` | `0`         | starting share difficulty (0 = work it out automatically) |
 | `dev_fee`       | 0.5          | developer fee, percent of each block reward (0 = off; see below) |
-| `min_share_diff`| 1e-6         | floor for every share difficulty          |
-| `var_diff`      | 1            | server-side variable difficulty           |
-| `extranonce_size` | 4          | extranonce2 bytes, 1..8                   |
-| `verifier_threads` | 4         | share verification pool size              |
-| `idle_timeout_s`| 300          | drop idle workers after this many seconds |
-| `stall_timeout_s` | 60         | drop workers dribbling a partial object   |
+| `min_share_diff`| 1e-6         | lowest share difficulty the bridge will use |
+| `var_diff`      | 1            | adjust each miner's share difficulty automatically |
+| `extranonce_size` | 4          | extranonce2 bytes, 1..8 (leave it alone unless a miner needs it) |
+| `verifier_threads` | 4         | how many shares are checked at the same time |
+| `idle_timeout_s`| 300          | disconnect a miner that has been silent this many seconds |
+| `stall_timeout_s` | 60         | disconnect a miner that sends half a message and stops |
 
 A `chmod 600` config file is required if it holds node credentials
-(`rpc_user`/`rpc_pass`/`rpc_cookie`), or the bridge refuses to start.
+(`rpc_user`/`rpc_pass`/`rpc_cookie`), or the bridge refuses to start. This
+stops other users of the machine from reading your node's password.
+
+To keep it running after you log out and start it at boot, use the systemd
+unit in `contrib/mercabridge.service` (edit the paths in it first).
+
+**Keep it private:** the bridge is meant for your own rigs on your own
+network. Do not open port 3333 to the internet unless you intend other people
+to mine to your address.
 
 ## Developer fee
+
+**In plain English:** the bridge is free. By default, half a percent of each
+block you find goes to the person who wrote it, and you can switch that off
+with one setting. Nothing is taken unless you actually find a block.
 
 mercabridge includes a developer fee of **0.5%**, and it is **on by default**.
 
@@ -81,6 +161,22 @@ leaving it on is appreciated.
 
 ## Behaviour
 
+**In plain English:** this is what the bridge does while it runs.
+
+- It keeps asking the node "what should we be mining now?" and sends that
+  work to every rig. When someone on the network finds a block, all rigs get
+  new work straight away.
+- Rigs send back "shares": proofs that they are working. A share is a near
+  miss, much easier to find than a block. Shares are not worth money in solo
+  mining; they are how the bridge measures each rig's hashrate and sees that
+  it is healthy.
+- The bridge sets how hard a share is for each rig separately, so a small rig
+  and a big rig both report in a few times a minute.
+- When a share is good enough to be a real block, the bridge builds the block
+  and gives it to the node. That is the moment you get paid.
+
+The same in technical terms:
+
 - **Jobs**: one poller thread long-polls the node. A new tip publishes a clean
   job push (with `set_difficulty`); a same-tip template refresh re-pushes at
   most once per 15 s.
@@ -96,7 +192,31 @@ leaving it on is appreciated.
   `mca_*` counters (valid shares, blocks accepted, worker state, reject
   reasons).
 
+## Reading the screen
+
+**In plain English:** every ten seconds the bridge prints a table with one
+row per rig and a totals row.
+
+| column | what it tells you |
+|---|---|
+| worker name | the name you gave the rig with `-u` |
+| hashrate / 1h / 24h | the rig's speed now, and averaged over the last hour and day. It is worked out from shares, so it jumps around for the first few minutes |
+| acc / stl / inv | shares accepted / stale (arrived just after a new block: normal in small numbers) / invalid (wrong: should stay at 0) |
+| blocks | blocks this rig has found |
+| uptime | how long the rig has been connected |
+
+Under the table: the estimated hashrate of the whole network, the current
+height, and how many blocks the node has refused (should be 0).
+
+A rough guide to how often you will find a block: your hashrate divided by
+the network hashrate is your share of all blocks. With 2% of the network you
+find about 1 block in 50.
+
 ## Monitoring
+
+**In plain English:** optional. If you want graphs in a web browser instead
+of a text table, the bridge can feed the free tools Prometheus and Grafana,
+and a ready-made dashboard is included. You can skip this completely.
 
 The Prometheus endpoint exposes `mca_*` counters/gauges (valid shares and
 share difficulty, blocks mined/accepted, per-worker state, node block
@@ -105,14 +225,37 @@ list and ready-made queries. A ready-to-import Grafana dashboard (with
 Prometheus provisioning) is in `contrib/grafana/`, and
 `contrib/docker-compose.yml` runs the Prometheus + Grafana pair for it.
 
+## Troubleshooting
+
+**In plain English:** the usual problems and what they mean.
+
+| what you see | what to do |
+|---|---|
+| `cannot decode payout address` or `address check FAILED` | the address is mistyped, or it belongs to a different network than the node (mainnet / testnet) |
+| `validateaddress failed` or `getblocktemplate failed` | the bridge cannot reach or log in to the node: check `rpc_url`, the cookie path or user and password, and that the node is running and synced |
+| the bridge refuses to start and mentions the config file's mode | run `chmod 600 config.yaml` |
+| the miner cannot connect | check the IP address and port 3333, and that a firewall between the rig and the bridge allows it |
+| the rig is connected but shows no hashrate | wait two or three minutes: the bridge starts with hard shares and eases them until the rig reports a few times a minute |
+| many invalid shares | the miner is not mining MCA's current algorithm, or its stratum dialect is not supported: see `docs/stratum.md` |
+| no blocks | that is solo mining. Compare your hashrate with the network hashrate under the table |
+
 ## Docs
 
+**In plain English:** deeper reference material, for when you need detail.
+
 - `docs/stratum.md` - MCA-STRATUM protocol support, dialects, timeouts, and
-  spec deviations.
-- `docs/metrics.md` - the full `mca_*` metric reference with PromQL examples.
+  spec deviations (read this if a miner will not connect or its shares are
+  refused).
+- `docs/metrics.md` - the full `mca_*` metric reference with PromQL examples
+  (read this if you build your own graphs).
 - `docs/testing.md` - what each test suite proves and how to run it.
 
 ## Tests
+
+**In plain English:** the program comes with its own checks, so you (or
+anyone reviewing it) can confirm it builds correct blocks before trusting it
+with real mining. `make test` runs the quick ones in under a minute and needs
+no node. All test data is invented; no real addresses or keys are used.
 
 `make test` is the default, node-free gate. See `docs/testing.md` for the full
 matrix (regtest e2e, keepalive, robustness, dialects, loadtest). In short:
@@ -127,6 +270,28 @@ matrix (regtest e2e, keepalive, robustness, dialects, loadtest). In short:
 - `tests/run_regtest_e2e.sh` - acceptance against a real `mercaturad` regtest
   node with on-chain verification (`getblock`/`getrawtransaction`/`gettxout`,
   verbatim resubmit -> `duplicate`). SKIPs when the node binary is absent.
+  `DEVFEE=1` also checks the developer-fee output on chain.
 - `tests/powcheck.c` - small MercaHash V2 verifier used by the mock node.
 
 All tests use invented data only (fake addresses, fake keys, loopback).
+
+## Words used here
+
+**In plain English:** a short glossary.
+
+- **Node**: the Mercatura program that holds the blockchain and talks to the
+  network.
+- **Solo mining**: mining for yourself; you keep every block you find.
+- **Stratum**: the language mining software uses to receive work and send
+  results.
+- **Share**: a near-miss result a miner sends to prove it is working.
+- **Share difficulty**: how hard a share is to find. Harder shares arrive
+  less often but each one counts for more.
+- **Block reward**: the new coins and fees paid to whoever finds a block.
+- **Coinbase**: the first transaction in a block, the one that pays the
+  block reward.
+- **Payout address**: your address, where the block reward is sent.
+
+## Licence
+
+MIT. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
