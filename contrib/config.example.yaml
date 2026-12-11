@@ -2,17 +2,32 @@
 #
 # Precedence: static defaults < this file < environment (MCA_<KEY>) < CLI flags.
 # Keys are case-sensitive; unknown keys are logged and ignored.
+# On/off settings take true/false, yes/no, on/off or 1/0. Values may be quoted;
+# a # after a space starts a comment.
 #
-# If the file carries RPC credentials (rpc_user/rpc_pass/rpc_cookie) the bridge
-# requires it to be readable only by its owner (mode 0600), or it refuses to
-# start. Run: chmod 600 config.yaml
+# If the file carries RPC credentials (rpc_user/rpc_pass/rpc_cookie, or a login
+# inside a node URL) the bridge requires it to be readable only by its owner
+# (mode 0600), or it refuses to start. Run: chmod 600 config.yaml
+#
+# The settings screen of the text interface (S, then W) writes this file back,
+# with its own comments; the previous file is kept once as config.yaml.bak.
 #
 # Every key can also be set by environment variable: the key name uppercased
 # with an MCA_ prefix, e.g. rpc_url -> MCA_RPC_URL.
 
 # --- node (required) ---------------------------------------------------------
-# JSON-RPC endpoint of the Mercatura node.
-rpc_url: http://127.0.0.1:4201
+# JSON-RPC endpoint of the Mercatura node. Mainnet RPC port: 27776 (the
+# default when the URL has none); testnet 27775, regtest 27773.
+rpc_url: http://127.0.0.1:27776
+
+# Backup nodes, used in order when the main node is down or not synced (in
+# initial block download, more than 2 blocks behind its headers, or no peers).
+# Each is checked every 5 s; the bridge leaves a node after 2 failed checks and
+# goes back to a node higher in the list after 3 good ones. They use the login
+# below unless the URL carries its own (http://user:pass@host:port).
+# backup_nodes:
+#   - http://192.168.1.20:27776
+#   - http://user:pass@192.168.1.21:27776
 
 # Auth: cookie file (path to the node's .cookie), or user + pass.
 # rpc_cookie: /var/lib/merca/.cookie
@@ -35,10 +50,16 @@ min_share_diff: 1e-6
 # worker produces about shares_per_min shares per minute.
 init_share_diff: 0
 shares_per_min: 20
-# 1 = server-side variable difficulty (windowed ladder, ~5 s evaluation).
-# 0 = fixed at init_share_diff (workers may still pin with suggest_difficulty,
+# true = server-side variable difficulty (windowed ladder, ~5 s evaluation).
+# false = fixed at init_share_diff (workers may still pin with suggest_difficulty,
 # the kobold set_difficulty dialect, or the d=<diff> password).
-var_diff: 1
+# auto_tune is another name for this setting.
+var_diff: true
+
+# Solo difficulty: every miner gets just under the network difficulty of each
+# job, so it reports blocks only. Same earnings; hashrate readings become rough
+# and the bridge checks almost nothing. Pinned miners keep their difficulty.
+solo_mining: false
 
 # extranonce2 size in bytes, 1..8.
 extranonce_size: 4
@@ -66,12 +87,24 @@ poll_timeout: 70
 prom_host: 0.0.0.0
 prom_port: 2114
 
-# --- logging -------------------------------------------------------------------
-# Console stats table (1) and per-interval stats log lines (1).
-print_stats: 1
-log_stats: 1
-# Print the full payout address in the startup log (0 = mask it).
-show_address: 0
+# --- screen and logging ---------------------------------------------------------
+# Full-screen text interface when started in a terminal (S settings, L log,
+# Q quit). Under systemd or with output to a file it is off by itself.
+tui: true
+# Colours: auto (terminal only, not when NO_COLOR is set), true or false.
+color: auto
+# Share counts in the table cover the last 24 h (true) or since the start (false).
+rolling_stats: false
+# Drop a rig from the table when it disconnects (false: it stays a day, dimmed).
+remove_disconnected_from_stats: false
+# Log each share difficulty change and the vardiff table.
+var_diff_stats: true
+# Console stats table every 10 s when the text interface is off (true), and the
+# same table in the log file (true).
+print_stats: true
+log_stats: true
+# Print the full payout address in the startup log (false = mask it).
+show_address: false
 # Log directory (default .); log file defaults to <log_dir>/mercabridge.log.
 log_dir: /var/log/mercabridge
 # Optional explicit log file (overrides log_dir for the file only).

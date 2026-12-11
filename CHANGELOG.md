@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.4.2
+
+- **A bridge that stops always says why in the log.** Run inside `screen` or
+  `tmux`, the bridge ended without a single log line when the session was
+  closed or killed (it did not handle the hang-up signal). It now stops
+  cleanly on SIGHUP and SIGQUIT as on SIGTERM, and logs which signal stopped
+  it.
+- **Three more thread-safety fixes**, found by running the race checker
+  against a miner that reconnects over and over under one name while the text
+  interface is drawing: new connections and new rigs are now added to their
+  lists under the lists' locks, and a connection's login fields are set under
+  the list lock (the screen and metrics threads read them).
+
+## 0.4.1
+
+Found on the first night of 0.4.0 on a live bridge.
+
+- **Solo difficulty no longer disconnects the rigs.** A rig on solo
+  difficulty only reports blocks, so it says nothing for long stretches, and
+  0.4.0 closed every rig after 5 minutes of that (the idle timeout). Silent
+  rigs now stay connected while solo difficulty is on; a connection that is
+  really dead is found by TCP keepalive probes within about 2 minutes. The
+  table no longer flags every rig `! no shares` on solo difficulty, and the
+  "rigs online" count there is the rigs connected.
+- **Auto-tune finds a rig's difficulty much sooner.** The starting difficulty
+  comes from the whole network's hashrate, far too high for one rig. Tuning
+  down took a minute or more per tenfold step, so after a restart the
+  hashrates read low for several minutes, and a very slow login (a miner's
+  own dev fee session) hit the idle timeout before it ever sent a share, then
+  started from the top again. Now the difficulty drops as soon as it is clear
+  that far too few shares are coming (7 were due and fewer than 15% came):
+  about 20 s per step.
+- **A rig that reconnects keeps its difficulty.** It starts on what auto-tune
+  last found for it, not on the starting difficulty. The same when solo
+  difficulty is switched off again.
+- **Solo difficulty screen is honest about hashrate.** With no shares there is
+  nothing to measure with: the hashrate columns show `-` (they sank to 0.00,
+  which looked like stopped rigs) and the Expected line says so.
+- **Three thread-safety fixes** found with ThreadSanitizer (all older than
+  0.4.0, none seen to cause a fault): a connection's socket is now closed
+  under its write lock (a share reply being sent at that instant could have
+  gone to a closed socket, or in theory to the next rig to connect); the
+  last-traffic time of a connection was written from two threads without
+  protection; and the release of a finished job or closed connection is now
+  properly ordered between threads.
+- **`--config` may name a file that does not exist yet.** The bridge starts
+  on the defaults and `W` in the settings writes the file there. (It used to
+  refuse to start.)
+
+## 0.4.0
+
+- **Backup nodes.** `backup_nodes` lists more Mercatura nodes, used in order
+  when the main node stops answering or is not synced (in initial block
+  download, more than 2 blocks behind its headers, or no peers on mainnet).
+  Every node is checked every 5 s; the bridge leaves a node after 2 failed
+  checks and goes back to a node higher in the list after 3 good ones. Rigs
+  stay connected throughout. A block found while the node in use does not
+  answer is offered to the other nodes. Backups use the main login unless
+  their URL carries one. New metrics `mca_node_up`, `mca_node_synced`,
+  `mca_node_active`, `mca_node_latency_seconds`, `mca_node_switches_total`,
+  and `/readyz` / `/healthz` on the Prometheus port.
+- **Text interface.** Started in a terminal, the bridge shows a live screen
+  in colour: `S` settings (every setting explained in plain English, with how
+  much it matters; most changes apply at once), `W` write them to the config
+  file, `L` the log, `Q` quit after asking. Under systemd it prints the stats
+  table as before. `tui: false` or `--tui 0` turns it off.
+- **Colours** on the stats table and summary (`color: auto|true|false`;
+  `NO_COLOR` is honoured). The log file never gets colour codes.
+- **Screen:** a Node line (node in use, synced, peers, response time, other
+  nodes), a Mode line, expected blocks a day, and Miner (software), Diff and
+  Stale% columns. Narrow windows drop the least useful columns first.
+- **Solo difficulty** (`solo_mining`): miners get just under the network
+  difficulty and report blocks only.
+- **New settings:** `rolling_stats`, `remove_disconnected_from_stats`,
+  `var_diff_stats`, `auto_tune` (same as `var_diff`), `--backup-nodes`,
+  `--solo`, `--tui`.
+- **Config file:** `true`/`false`, `yes`/`no`, `on`/`off` are understood
+  (`var_diff: true` used to mean off); quoted values keep a `#`; YAML lists;
+  `key = value`. `config.yaml` beside the program is now really found (the
+  lookup used the wrong folder). `--var-diff 0` now works.
+- **Node connection:** the default RPC port is Mercatura's 27776 (it was
+  8332); connecting gives up after 5 s and a stuck request after its time
+  limit, so a dead node can no longer hold up block submission; the node's own
+  error message is kept on an HTTP 500; a rare one-byte overrun on a full
+  response buffer is fixed; requests are safe from several threads at once.
+- A rig's Blocks count includes blocks the node refused (the summary still
+  counts only accepted ones as found).
+
 ## 0.3.4
 
 - **Network difficulty and block estimates were wrong in 0.3.3.** The

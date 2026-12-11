@@ -136,6 +136,42 @@ if grep -q "per-IP connection cap" "$BRLOG2"; then ok "log shows: per-IP connect
 fi
 stop_bridge
 
+# --- phase 3: solo difficulty: a silent rig is not an idle one ------------------
+# On solo difficulty a rig only reports blocks, so it may say nothing for hours. It must stay connected
+# (dead connections are found by the TCP keepalive instead).
+BRLOG3="$WORK/bridge3.log"
+MCA_SOLO_MINING=true start_bridge 18066 18067 16 "$IDLE" 3600 "$BRLOG3"
+say "phase 3: solo difficulty, silent rig for $WAIT s (idle timeout ${IDLE}s)"
+python3 - "$WAIT" >"$WORK/c3.txt" 2>&1 <<'PYEOF'
+import json, socket, sys, time
+wait = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", 18066), timeout=5)
+s.sendall(b'{"id":1,"method":"mining.subscribe","params":["quietrig/1.0"]}\n')
+s.sendall(b'{"id":2,"method":"mining.authorize","params":["quietrig","x"]}\n')
+end = time.time() + wait
+buf = b""
+s.settimeout(1)
+closed = False
+while time.time() < end:
+    try:
+        d = s.recv(65536)
+        if not d:
+            closed = True
+            break
+        buf += d
+    except socket.timeout:
+        pass
+msgs = [json.loads(l) for l in buf.decode().splitlines() if l.strip()]
+diffs = [m["params"][0] for m in msgs if m.get("method") == "mining.set_difficulty"]
+print("closed" if closed else "open", "difficulty", diffs[-1] if diffs else None)
+sys.exit(1 if closed or not diffs else 0)
+PYEOF
+RC=$?
+cat "$WORK/c3.txt"
+if [ "$RC" -eq 0 ]; then ok "silent rig still connected on solo difficulty"; else fail "silent rig was closed on solo difficulty"; fi
+if grep -q "idle timeout" "$BRLOG3"; then fail "log shows an idle timeout on solo difficulty"; else ok "no idle timeout logged"; fi
+stop_bridge
+
 if [ "$FAILS" -eq 0 ]; then
   say "ROBUSTNESS PASS"
   exit 0
@@ -143,5 +179,6 @@ else
   say "ROBUSTNESS FAILED ($FAILS failures)"
   echo "----- bridge1 log (tail) -----"; tail -n 30 "$BRLOG1"
   echo "----- bridge2 log (tail) -----"; tail -n 30 "$BRLOG2"
+  echo "----- bridge3 log (tail) -----"; tail -n 30 "$BRLOG3"
   exit 1
 fi

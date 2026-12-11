@@ -5,7 +5,7 @@ CFLAGS  ?= -O2 -std=gnu11 -Wall -Wextra
 LDLIBS  := -lpthread -lm
 B       := build
 
-.PHONY: all test regtest-e2e keepalive robustness dialects loadtest dist clean
+.PHONY: all test failover tui-test regtest-e2e keepalive robustness dialects loadtest dist clean
 
 all: $(B)/mercabridge$(EXE)
 
@@ -38,6 +38,15 @@ test: $(B)/bridge_selftest$(EXE) $(B)/mercabridge$(EXE) $(B)/powcheck$(EXE)
 	$(B)/bridge_selftest$(EXE)
 	python3 tests/mock_selfcheck.py
 	./tests/run_mock_e2e.sh
+
+# Backup nodes: two mock nodes; main goes into initial sync, comes back, is stopped and restarted, and the
+# bridge must move to the backup and back while shares and blocks keep going. ~2 min, own target.
+failover: build/mercabridge build/powcheck build/testminer
+	./tests/run_failover_e2e.sh
+
+# Text interface in a pseudo-terminal: screens, colours, settings keys, W save, L log, Q quit. ~1 min.
+tui-test: build/mercabridge build/powcheck build/testminer
+	python3 -I tests/tui_pty_test.py "$$(pwd)/build"
 
 # Real regtest acceptance: needs mercaturad under $(MCA_DL) (default ~/dl/mercatura)
 # or MERCATURAD=/path/to/mercaturad. SKIPs (exit 0) when the binary is absent.

@@ -185,6 +185,10 @@ class MockNode:
         self.tx1, self.tx2 = mktx(1), mktx(2)
         self.job = None
         self.jobs = {}
+        self.ibd_file = getattr(ap, "ibd_file", "")
+
+    def ibd(self):
+        return bool(self.ibd_file) and os.path.exists(self.ibd_file)
 
     def new_template(self):
         now = int(time.time())
@@ -430,6 +434,15 @@ class MockNode:
     def handle(self, method, params, auth_ok):
         if not auth_ok:
             return None, {"code": -32600, "message": "auth failed"}
+        if self.ibd():
+            # --ibd-file exists: behave like a node in initial block download
+            if method == "getblocktemplate":
+                return None, {"code": -10, "message": "Mercatura is in initial sync and waiting for blocks..."}
+            if method == "getblockchaininfo":
+                return {"chain": "regtest", "blocks": self.height - 1, "headers": self.height + 50,
+                        "initialblockdownload": True}, None
+        if method == "getconnectioncount":
+            return 8, None
         if method == "getblocktemplate":
             if self.job is None:
                 self.job = self.new_template()
@@ -452,7 +465,8 @@ class MockNode:
         if method == "getnetworkhashps":
             return 1000000.0, None
         if method == "getblockchaininfo":
-            return {"chain": "regtest", "blocks": self.height - 1, "headers": self.height - 1}, None
+            return {"chain": "regtest", "blocks": self.height - 1, "headers": self.height - 1,
+                    "initialblockdownload": False}, None
         return None, {"code": -32601, "message": "Method not found: %s" % method}
 
 
@@ -509,6 +523,7 @@ def main():
     ap.add_argument("--payout-addr", required=True)
     ap.add_argument("--status", required=True)
     ap.add_argument("--powcheck", required=True)
+    ap.add_argument("--ibd-file", default="", help="while this file exists, act as a node in initial block download")
     ap = ap.parse_args()
     node = MockNode(ap)
     srv = ThreadingHTTPServer(("127.0.0.1", ap.port), make_handler(node))

@@ -9,6 +9,8 @@
 // 0.2.0+: stand-alone reactor (no per-connection threads), config file + env + CLI,
 // multi-worker with variable difficulty, per-job share de-duplication, stale/tip
 // check, multi-output coinbase builder, Hoosat-style stats table + Prometheus.
+// 0.4.0+: backup nodes (failover and back), colour-coded full-screen text interface
+// with a settings screen (taken from the FKFC Hoosat bridge), solo difficulty.
 //
 // SPDX-License-Identifier: MIT
 #include <stdio.h>
@@ -34,13 +36,16 @@
 #include <math.h>
 #include <fcntl.h>
 #include <ctype.h>
+#include <netdb.h>
+#include <termios.h>
+#include <sys/ioctl.h>
 
 #include "mercahash2.h"
 #include "sha256.h"
 #include "u256.h"
 #include "json_mini.h"
 
-#define MB_VER "0.3.4"
+#define MB_VER "0.4.2"
 #define MAXTX 512
 #define TXD_MAX (384 * 1024)
 #define BLK_MAX (8 * 1024 * 1024)
@@ -51,6 +56,8 @@
 #define OBJ_CAP (16 * 1024)
 #define CBOUT_MAX 6
 #define SEEN_SLOTS 65536
+#define MAX_NODES 8       // main node + up to 7 backup nodes
+#define DEFAULT_RPC_PORT 27776 // Mercatura mainnet RPC
 
 // ---------------------------------------------------------------- config
 
@@ -80,6 +87,15 @@ typedef struct {
     char rpc_pass[256];
     char payout_address[256];
     char config_file[512];
+    // 0.4.0 (from the FKFC Hoosat bridge)
+    char backup_nodes[MAX_NODES - 1][256]; // used in this order when the main node is down or not synced
+    int  nbackup;
+    int  solo_mining;        // miners get the network difficulty, so they only report blocks
+    int  rolling_stats;      // share counts in the table cover the last 24 h (0 = since the bridge started)
+    int  var_diff_stats;     // log every difficulty change and the vardiff table
+    int  remove_disconnected;// drop a rig's row as soon as it disconnects (0 = keep it for a day)
+    int  tui;                // full-screen text interface when started in a terminal
+    int  color;              // 0 off, 1 on, 2 auto (in a terminal, unless NO_COLOR is set)
 } cfg_t;
 
 // Static defaults so the selftest (which #includes this file and has no main) sees a
@@ -104,6 +120,9 @@ static cfg_t cfg = {
     .verifier_threads = 4,
     .share_queue    = 8192,
     .poll_timeout   = 70,
+    .var_diff_stats = 1,
+    .tui            = 1,
+    .color          = 2,
 };
 
 static FILE *g_logf = NULL;
@@ -111,30 +130,67 @@ static char g_logdir[512] = ".";
 static char g_blockdir[600];
 static char g_logfile[1024]; // log_to_file / --log target (optional)
 static atomic_int g_stop = 0;
+static atomic_int g_tui_on = 0; // the text interface owns the terminal: log lines go to the log screen only
 
 // ---------------------------------------------------------------- logging
 
+// The last LOGRING log lines, for the text interface's log pane and log screen.
+#define LOGRING 1000
+static char *g_logring[LOGRING];
+static int g_loghead = 0, g_logn = 0;
+static pthread_mutex_t g_logl = PTHREAD_MUTEX_INITIALIZER;
+
+static void logring_add(const char *hms, const char *msg)
+{
+    size_t n = strlen(hms) + strlen(msg) + 2;
+    char *s = (char *)malloc(n);
+    if (!s) return;
+    snprintf(s, n, "%s %s", hms, msg);
+    for (char *p = s; *p; p++)
+        if ((unsigned char)*p < 32 || (unsigned char)*p > 126) *p = ' '; // the screen is plain ASCII
+    pthread_mutex_lock(&g_logl);
+    free(g_logring[g_loghead]);
+    g_logring[g_loghead] = s;
+    g_loghead = (g_loghead + 1) % LOGRING;
+    if (g_logn < LOGRING) g_logn++;
+    pthread_mutex_unlock(&g_logl);
+}
+
+// Copies up to max log lines, newest last, skipping the newest `skip` lines. Returns the count; free each line.
+static int logring_tail(char **out, int max, int skip)
+{
+    pthread_mutex_lock(&g_logl);
+    if (skip > g_logn) skip = g_logn;
+    int avail = g_logn - skip;
+    int n = avail < max ? avail : max;
+    for (int i = 0; i < n; i++) {
+        int idx = (g_loghead - skip - n + i + 2 * LOGRING) % LOGRING;
+        out[i] = strdup(g_logring[idx] ? g_logring[idx] : "");
+    }
+    pthread_mutex_unlock(&g_logl);
+    return n;
+}
+
 static void logf_(const char *fmt, ...)
 {
-    char t[32];
+    char t[32], hms[16];
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
     strftime(t, sizeof t, "%Y-%m-%d %H:%M:%S", &tm);
+    strftime(hms, sizeof hms, "%H:%M:%S", &tm);
+    char msg[2048];
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "%s ", t);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
+    if (!atomic_load_explicit(&g_tui_on, memory_order_relaxed))
+        fprintf(stderr, "%s %s\n", t, msg);
     if (g_logf) {
-        va_start(ap, fmt);
-        fprintf(g_logf, "%s ", t);
-        vfprintf(g_logf, fmt, ap);
-        fputc('\n', g_logf);
+        fprintf(g_logf, "%s %s\n", t, msg);
         fflush(g_logf);
-        va_end(ap);
     }
+    logring_add(hms, msg);
 }
 
 // ---------------------------------------------------------------- hex / byte utils
@@ -474,6 +530,20 @@ static double g_net_diff = 0;
 static double g_net_rate = 0;
 static pthread_mutex_t g_statl = PTHREAD_MUTEX_INITIALIZER;
 static atomic_ullong g_last_notify = 0;
+static double g_init_diff = 1e-6;   // share difficulty a new connection starts with (init_share_diff, or worked out)
+static atomic_int g_solo = 0;       // cfg.solo_mining, readable from every thread
+// Share difficulty for solo mode: a hair under the network difficulty, so that every hash that is a block
+// also passes as a share (rounding in the share target must never turn a block into a "low difficulty" share).
+#define SOLO_DIFF_MARGIN 0.9999
+static double nbits_to_diff(uint32_t nbits);
+// The share target is worked out from round(difficulty * 1e9) (u256_share_target, as miners do), so the solo
+// difficulty is rounded down to whole 1e-9 steps: the margin then always holds. Below 1e-9 (only regtest has such
+// an easy network) the smallest step is used, and a few blocks can miss the share target there.
+static double solo_diff_for(uint32_t nbits)
+{
+    double steps = floor(nbits_to_diff(nbits) * SOLO_DIFF_MARGIN * 1e9);
+    return (steps < 1 ? 1 : steps) / 1e9;
+}
 
 static void job_ref(job_t *j) { atomic_fetch_add_explicit(&j->refcnt, 1, memory_order_relaxed); }
 
@@ -486,7 +556,7 @@ static void job_free_tx(job_t *j)
 static void job_unref(job_t *j)
 {
     if (!j) return;
-    if (atomic_fetch_sub_explicit(&j->refcnt, 1, memory_order_relaxed) != 1) return;
+    if (atomic_fetch_sub_explicit(&j->refcnt, 1, memory_order_acq_rel) != 1) return; // the last holder frees
     job_free_tx(j);
     seen_free(j->seen);
     free(j);
@@ -720,17 +790,23 @@ static int build_block(job_t *j, const uint8_t en1[EN1_SZ], const uint8_t en2[EN
 
 // ---------------------------------------------------------------- worker table
 
+// One minute of a worker's 24 h history.
+typedef struct { uint32_t t; uint32_t acc, stale, inv; double work; } wmin_t;
+
 typedef struct worker_s {
     char label[128];
     char wallet[256];
     uint64_t acc, stale, invalid, dup, blocks, accepted, disconnects, jobs_sent;
     double diff_acc;
     struct { uint32_t t; double work; } win[60];
-    struct { uint32_t t; double work; } w24[1440];
+    wmin_t w24[1440];  // per minute, last 24 h
     uint32_t ip;
     double diff;
+    double tuned_diff; // the share difficulty auto-tune last settled on for this rig: where it starts again after a reconnect
     double exp_blk;    // blocks this worker's accepted shares were expected to find (sum of share diff / network diff)
     time_t t_start, last_active, last_block;
+    char agent[32];    // miner software, from mining.subscribe
+    int conns;         // live connections (worked out when the table is drawn)
     struct worker_s *next;
 } worker_t;
 
@@ -764,17 +840,32 @@ static const char *worker_show(const char *login, char *out, size_t n)
 static worker_t *worker_get(const char *user)
 {
     if (!user || !user[0]) return NULL;
-    for (worker_t *w = g_wk; w; w = w->next)
-        if (!strcmp(w->label, user)) return w;
-    if (g_wkcount >= cfg.max_workers) return NULL;
-    worker_t *w = (worker_t *)calloc(1, sizeof *w);
-    if (!w) return NULL;
-    worker_split(user, w->label, sizeof w->label, w->wallet, sizeof w->wallet);
-    w->t_start = w->last_active = time(NULL);
-    w->next = g_wk;
-    g_wk = w;
-    g_wkcount++;
+    // Under the lock: the screen and metrics threads walk this list while the event loop adds to it.
+    pthread_mutex_lock(&g_wkl);
+    worker_t *w = g_wk;
+    while (w && strcmp(w->label, user)) w = w->next;
+    if (!w && g_wkcount < cfg.max_workers && (w = (worker_t *)calloc(1, sizeof *w)) != NULL) {
+        worker_split(user, w->label, sizeof w->label, w->wallet, sizeof w->wallet);
+        w->t_start = w->last_active = time(NULL);
+        w->next = g_wk;
+        g_wk = w;
+        g_wkcount++;
+    }
+    pthread_mutex_unlock(&g_wkl);
     return w;
+}
+
+// The worker's slot for the current minute in the 24 h ring (cleared when it is reused). Caller holds g_wkl.
+static wmin_t *worker_minute(worker_t *w, time_t now)
+{
+    uint32_t m = (uint32_t)(now / 60);
+    uint32_t wi = m % 1440;
+    if (w->w24[wi].t != m) {
+        w->w24[wi].t = m;
+        w->w24[wi].work = 0;
+        w->w24[wi].acc = w->w24[wi].stale = w->w24[wi].inv = 0;
+    }
+    return &w->w24[wi];
 }
 
 // work units: a share at difficulty d represents 2^32 * d hashes
@@ -796,10 +887,9 @@ static void worker_add_share(worker_t *w, double diff)
     uint32_t slot = (uint32_t)(now % 60);
     if (w->win[slot].t != (uint32_t)now) { w->win[slot].t = (uint32_t)now; w->win[slot].work = 0; }
     w->win[slot].work += work;
-    uint32_t m = (uint32_t)(now / 60);
-    uint32_t wi = m % 1440;
-    if (w->w24[wi].t != m) { w->w24[wi].t = m; w->w24[wi].work = 0; }
-    w->w24[wi].work += work;
+    wmin_t *mn = worker_minute(w, now);
+    mn->work += work;
+    mn->acc++;
     pthread_mutex_unlock(&g_wkl);
 }
 
@@ -808,10 +898,11 @@ static void worker_inc(worker_t *w, const char *field)
     if (!w) return;
     time_t now = time(NULL);
     pthread_mutex_lock(&g_wkl);
-    if (!strcmp(field, "acc")) w->acc++;
-    else if (!strcmp(field, "stale")) w->stale++;
-    else if (!strcmp(field, "invalid")) w->invalid++;
-    else if (!strcmp(field, "dup")) w->dup++;
+    wmin_t *mn = worker_minute(w, now);
+    if (!strcmp(field, "acc")) { w->acc++; mn->acc++; }
+    else if (!strcmp(field, "stale")) { w->stale++; mn->stale++; }
+    else if (!strcmp(field, "invalid")) { w->invalid++; mn->inv++; }
+    else if (!strcmp(field, "dup")) { w->dup++; mn->stale++; }
     else if (!strcmp(field, "disconnects")) w->disconnects++;
     w->last_active = now;
     pthread_mutex_unlock(&g_wkl);
@@ -885,15 +976,17 @@ static void add_rej_other(const char *reason)
 typedef struct conn_s {
     atomic_int refcnt;
     int fd;
-    volatile int dead;
+    atomic_int dead;
     uint32_t ip;
-    time_t t_start, last_rx, last_any, partial_since;
+    time_t t_start, last_rx, partial_since;
+    atomic_llong last_any; // last traffic either way; written from the event loop and from threads that send
     uint8_t *rbuf;
     size_t rlen;
     uint8_t en1[EN1_SZ];
     char en1hex[EN1_SZ * 2 + 1];
     char worker[256];
     char wallet[256];
+    char agent[32];      // miner software, from mining.subscribe
     int subscribed, authorized, fixed;
     double diff, prev_diff;
     atomic_int vd_shares;
@@ -918,7 +1011,7 @@ static conn_t *conn_ref(conn_t *c)
 static void conn_unref(conn_t *c)
 {
     if (!c) return;
-    if (atomic_fetch_sub_explicit(&c->refcnt, 1, memory_order_relaxed) != 1) return;
+    if (atomic_fetch_sub_explicit(&c->refcnt, 1, memory_order_acq_rel) != 1) return; // the last holder frees
     pthread_mutex_destroy(&c->wlock);
     free(c->rbuf);
     free(c);
@@ -936,16 +1029,19 @@ static conn_t *conn_new(int fd, uint32_t ip)
     }
     c->ip = ip;
     time_t now = time(NULL);
-    c->t_start = c->last_rx = c->last_any = now;
+    c->t_start = c->last_rx = now;
+    atomic_store_explicit(&c->last_any, (long long)now, memory_order_relaxed);
     c->rbuf = (uint8_t *)malloc(RBUF_CAP);
-    c->diff = cfg.init_share_diff > 0 ? cfg.init_share_diff : cfg.min_share_diff;
+    c->diff = g_init_diff > 0 ? g_init_diff : cfg.min_share_diff;
     c->diff = c->diff < cfg.min_share_diff ? cfg.min_share_diff : c->diff;
     c->prev_diff = c->diff;
     c->vd_t0 = now;
     pthread_mutex_init(&c->wlock, NULL);
+    pthread_mutex_lock(&g_conl_lock); // other threads walk the list
     c->next = g_conl;
     g_conl = c;
     g_conncount++;
+    pthread_mutex_unlock(&g_conl_lock);
     return c;
 }
 
@@ -959,6 +1055,18 @@ static void conn_unlink(conn_t *c)
     conn_unref(c); // list ref
 }
 
+// Closes the socket. Under the write lock: a verifier thread may be about to send a reply on it, and a closed
+// descriptor number can be handed straight to the next rig that connects.
+static void conn_close_fd(conn_t *c)
+{
+    pthread_mutex_lock(&c->wlock);
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+    pthread_mutex_unlock(&c->wlock);
+}
+
 static void conn_send_nolock(conn_t *c, const char *line)
 {
     if (c->dead || c->fd < 0) return;
@@ -968,7 +1076,7 @@ static void conn_send_nolock(conn_t *c, const char *line)
         if (k <= 0) { c->dead = 1; return; }
         off += (size_t)k;
     }
-    c->last_any = time(NULL);
+    atomic_store_explicit(&c->last_any, (long long)time(NULL), memory_order_relaxed);
 }
 
 static void conn_send(conn_t *c, const char *line)
@@ -1054,6 +1162,14 @@ static void push_job(job_t *j, int clean, int send_diff, conn_t *only)
 
         char buf[8192];
         int off = 0;
+        if (send_diff && atomic_load_explicit(&g_solo, memory_order_relaxed) && !c->fixed) {
+            // Solo: the miner gets the network difficulty of this job, so it only reports blocks.
+            double sd = solo_diff_for(j->nbits);
+            if (sd > 0 && sd != c->diff) {
+                c->prev_diff = c->diff;
+                c->diff = sd;
+            }
+        }
         if (send_diff)
             off = snprintf(buf + off, sizeof buf - (size_t)off,
                            "{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[%.9e]}\n", c->diff);
@@ -1090,117 +1206,234 @@ static void push_job(job_t *j, int clean, int send_diff, conn_t *only)
 
 // ---------------------------------------------------------------- RPC client
 
-static void auth_header(char *out, size_t cap)
+// Where one node is and how to log in to it.
+typedef struct {
+    char host[128];
+    int  port;
+    char path[128];
+    char auth[760];   // "Authorization: Basic ...\r\n" from a login in the node's URL; "" = the main login
+    char show[160];   // host:port, for screens and logs (never the login)
+} nodeaddr_t;
+
+// ---------------------------------------------------------------- nodes (main + backups), state
+
+#define NODE_PROBE_S 5         // seconds between health checks of each node
+#define NODE_FAIL_CHECKS 2     // failed checks in a row before the bridge leaves the node it is using
+#define NODE_RETURN_CHECKS 3   // good checks in a row before the bridge goes back to a node higher in the list
+#define NODE_CALL_TIMEOUT 10   // seconds for a health check call
+
+// One node in the list. The bridge mines on the first healthy node of the list, moves down the list when that
+// one fails, and back up once a node higher in the list has been healthy for a few checks - like the backup
+// pools of a miner.
+typedef struct {
+    int used;
+    int bad_url;               // the URL could not be read: never used
+    char url[256];             // as configured (may hold a login: never shown)
+    nodeaddr_t a;
+    unsigned ver;              // new for every URL put in a slot: results of an older check are dropped
+    int checked;               // at least one health check finished
+    int connected;             // answers RPC calls
+    int synced;                // can hand out work: not in initial block download, has peers, not behind
+    int fails, good;           // failed / good checks in a row
+    int peers;                 // -1 = unknown
+    long long blocks, headers;
+    double latency_ms;
+    char chain[16];
+    char err[120];             // why the node is down or not synced ("" = fine)
+} node_t;
+
+static node_t g_nodes[MAX_NODES];
+static int g_nnodes = 0;
+static int g_active = -1;               // index into g_nodes of the node in use, -1 = none
+static unsigned g_node_ver = 0;
+static unsigned long long g_node_switches = 0;
+static atomic_uint g_node_gen = 1;      // changes whenever the node in use changes
+static pthread_mutex_t g_nodel = PTHREAD_MUTEX_INITIALIZER;
+
+// ---------------------------------------------------------------- RPC client, calls
+
+static void b64_encode(const char *in, char *out, size_t cap)
 {
-    if (cfg.rpc_cookie[0]) {
-        FILE *f = fopen(cfg.rpc_cookie, "r");
-        char line[1024] = {0};
-        if (f && fgets(line, sizeof line, f)) {
-            line[strcspn(line, "\r\n")] = 0;
-            static char b64[1536];
-            // base64 of the whole line
-            static const char *T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            int o = 0;
-            const uint8_t *in = (const uint8_t *)line;
-            int n = (int)strlen(line);
-            for (int i = 0; i < n; i += 3) {
-                uint32_t v = (uint32_t)in[i] << 16;
-                if (i + 1 < n) v |= (uint32_t)in[i + 1] << 8;
-                if (i + 2 < n) v |= in[i + 2];
-                b64[o++] = T[(v >> 18) & 63];
-                b64[o++] = T[(v >> 12) & 63];
-                b64[o++] = i + 1 < n ? T[(v >> 6) & 63] : '=';
-                b64[o++] = i + 2 < n ? T[v & 63] : '=';
-            }
-            b64[o] = 0;
-            snprintf(out, cap, "Authorization: Basic %s\r\n", b64);
-            fclose(f);
-            return;
-        }
-        if (f) fclose(f);
-    }
-    char up[512];
-    snprintf(up, sizeof up, "%s:%s", cfg.rpc_user, cfg.rpc_pass);
     static const char *T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    static char b64[768];
-    int o = 0;
-    const uint8_t *in = (const uint8_t *)up;
-    int n = (int)strlen(up);
-    for (int i = 0; i < n; i += 3) {
-        uint32_t v = (uint32_t)in[i] << 16;
-        if (i + 1 < n) v |= (uint32_t)in[i + 1] << 8;
-        if (i + 2 < n) v |= in[i + 2];
-        b64[o++] = T[(v >> 18) & 63];
-        b64[o++] = T[(v >> 12) & 63];
-        b64[o++] = i + 1 < n ? T[(v >> 6) & 63] : '=';
-        b64[o++] = i + 2 < n ? T[v & 63] : '=';
+    size_t o = 0, n = strlen(in);
+    const uint8_t *p = (const uint8_t *)in;
+    for (size_t i = 0; i < n && o + 5 < cap; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16;
+        if (i + 1 < n) v |= (uint32_t)p[i + 1] << 8;
+        if (i + 2 < n) v |= p[i + 2];
+        out[o++] = T[(v >> 18) & 63];
+        out[o++] = T[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? T[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? T[v & 63] : '=';
     }
-    b64[o] = 0;
-    snprintf(out, cap, "Authorization: Basic %s\r\n", b64);
+    out[o] = 0;
 }
 
-static int http_post(const char *body, char **out, char **err, int *http_code, int timeout_s)
+// The main login: the node's cookie file (re-read on every call: the node writes a new one when it restarts),
+// or rpc_user/rpc_pass. Thread-safe (no static buffers: the poller, the verifiers and the node checks all call it).
+static void auth_header(char *out, size_t cap)
 {
-    // parse host:port from cfg.rpc_url
-    static char host[128];
-    static int port;
-    const char *u = cfg.rpc_url;
-    if (!strncmp(u, "http://", 7)) u += 7;
-    if (strchr(u, '@')) u = strchr(u, '@') + 1;
-    const char *cp = strchr(u, ':');
-    const char *sl = strchr(u, '/');
-    size_t hl = strlen(u);
-    if (cp && (size_t)(cp - u) < hl) hl = (size_t)(cp - u);
-    if (sl && (size_t)(sl - u) < hl) hl = (size_t)(sl - u);
-    if (hl >= sizeof host) hl = sizeof host - 1;
-    memcpy(host, u, hl); host[hl] = 0;
-    port = (cp && (size_t)(cp - u) == hl) ? atoi(cp + 1) : 8332;
+    char up[1024] = {0};
+    if (cfg.rpc_cookie[0]) {
+        FILE *f = fopen(cfg.rpc_cookie, "r");
+        if (f) {
+            if (!fgets(up, sizeof up, f)) up[0] = 0;
+            fclose(f);
+            up[strcspn(up, "\r\n")] = 0;
+        }
+    }
+    if (!up[0]) snprintf(up, sizeof up, "%s:%s", cfg.rpc_user, cfg.rpc_pass);
+    char b64[1400];
+    b64_encode(up, b64, sizeof b64);
+    snprintf(out, cap, "Authorization: Basic %s\r\n", b64);
+    memset(up, 0, sizeof up);
+}
 
+// Reads http://[user:pass@]host[:port][/path] (or host[:port]). The port defaults to Mercatura's mainnet RPC
+// port. Returns 0, or -1 with the reason in err.
+static int node_parse_url(const char *url, nodeaddr_t *a, char *err, size_t errcap)
+{
+    memset(a, 0, sizeof *a);
+    const char *u = url;
+    while (*u == ' ' || *u == '\t') u++;
+    if (!strncmp(u, "https://", 8)) { snprintf(err, errcap, "https is not supported, use http://"); return -1; }
+    if (!strncmp(u, "http://", 7)) u += 7;
+    const char *end = u + strcspn(u, "/ \t");
+    const char *at = NULL;
+    for (const char *p = u; p < end; p++)
+        if (*p == '@') at = p;
+    if (at) {
+        char up[512];
+        size_t ul = (size_t)(at - u);
+        if (ul >= sizeof up) { snprintf(err, errcap, "login too long"); return -1; }
+        memcpy(up, u, ul);
+        up[ul] = 0;
+        if (!strchr(up, ':')) { snprintf(err, errcap, "a login in a node URL is user:password@"); return -1; }
+        char b64[700];
+        b64_encode(up, b64, sizeof b64);
+        snprintf(a->auth, sizeof a->auth, "Authorization: Basic %s\r\n", b64);
+        memset(up, 0, sizeof up);
+        u = at + 1;
+    }
+    const char *colon = NULL;
+    for (const char *p = u; p < end; p++)
+        if (*p == ':') colon = p;
+    const char *hend = colon ? colon : end;
+    size_t hl = (size_t)(hend - u);
+    if (hl == 0 || hl >= sizeof a->host) { snprintf(err, errcap, "no host in node URL"); return -1; }
+    memcpy(a->host, u, hl);
+    a->host[hl] = 0;
+    for (const char *p = a->host; *p; p++)
+        if (!(isalnum((unsigned char)*p) || *p == '.' || *p == '-' || *p == '_')) {
+            snprintf(err, errcap, "bad host in node URL");
+            return -1;
+        }
+    a->port = DEFAULT_RPC_PORT;
+    if (colon) {
+        char *pe;
+        long pt = strtol(colon + 1, &pe, 10);
+        if (pe != end || pt < 1 || pt > 65535) { snprintf(err, errcap, "bad port in node URL"); return -1; }
+        a->port = (int)pt;
+    }
+    if (*end == '/') {
+        size_t pl = strcspn(end, " \t\r\n");
+        if (pl >= sizeof a->path) pl = sizeof a->path - 1;
+        memcpy(a->path, end, pl);
+        a->path[pl] = 0;
+    } else {
+        snprintf(a->path, sizeof a->path, "/");
+    }
+    snprintf(a->show, sizeof a->show, "%s:%d", a->host, a->port);
+    return 0;
+}
+
+// TCP connect with a time limit (a node that is switched off must not hold the caller for minutes).
+static int tcp_connect(const nodeaddr_t *a, int timeout_s, char *err, size_t errcap)
+{
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
-        *err = strdup("bad RPC host");
+    sa.sin_port = htons((uint16_t)a->port);
+    if (inet_pton(AF_INET, a->host, &sa.sin_addr) != 1) {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(a->host, NULL, &hints, &res) != 0 || !res) {
+            snprintf(err, errcap, "cannot find host %s", a->host);
+            if (res) freeaddrinfo(res);
+            return -1;
+        }
+        sa.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+        freeaddrinfo(res);
+    }
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { snprintf(err, errcap, "%s", strerror(errno)); return -1; }
+    int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int r = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+    if (r < 0 && errno != EINPROGRESS) {
+        snprintf(err, errcap, "%s", strerror(errno));
+        close(fd);
         return -1;
     }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
-        *err = strdup("RPC connect failed");
-        if (fd >= 0) close(fd);
+    if (r < 0) {
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        int pr;
+        do { pr = poll(&pfd, 1, timeout_s * 1000); } while (pr < 0 && errno == EINTR);
+        int soerr = 0;
+        socklen_t sl = sizeof soerr;
+        if (pr <= 0) {
+            snprintf(err, errcap, "no answer within %d s", timeout_s);
+            close(fd);
+            return -1;
+        }
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+        if (soerr) {
+            snprintf(err, errcap, "%s", strerror(soerr));
+            close(fd);
+            return -1;
+        }
+    }
+    fcntl(fd, F_SETFL, fl);
+    return fd;
+}
+
+// One HTTP POST. gen != 0: give up when the node in use changes (a long poll on a node the bridge has left).
+// Returns 0 with the body in *out, or -1 with the reason in *err.
+static int http_post_to(const nodeaddr_t *a, const char *body, char **out, char **err, int *http_code,
+                        int timeout_s, unsigned gen)
+{
+    char e[160];
+    int fd = tcp_connect(a, timeout_s < 5 ? timeout_s : 5, e, sizeof e);
+    if (fd < 0) {
+        char m[200];
+        snprintf(m, sizeof m, "RPC connect failed: %s", e);
+        *err = strdup(m);
         return -1;
     }
     struct timeval tv = {10, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 
-    char auth[2048];
-    auth_header(auth, sizeof auth);
-    int rn = snprintf(NULL, 0,
-                      "POST / HTTP/1.1\r\n"
-                      "Host: %s:%d\r\n"
-                      "User-Agent: mercabridge/%s\r\n"
-                      "Content-Type: application/json\r\n"
-                      "%s"
-                      "Connection: close\r\n"
-                      "Content-Length: %zu\r\n"
-                      "\r\n"
-                      "%s",
-                      host, port, MB_VER, auth, strlen(body), body);
+    char auth[1500];
+    if (a->auth[0]) snprintf(auth, sizeof auth, "%s", a->auth);
+    else auth_header(auth, sizeof auth);
+    const char *reqfmt = "POST %s HTTP/1.1\r\n"
+                         "Host: %s:%d\r\n"
+                         "User-Agent: mercabridge/%s\r\n"
+                         "Content-Type: application/json\r\n"
+                         "%s"
+                         "Connection: close\r\n"
+                         "Content-Length: %zu\r\n"
+                         "\r\n"
+                         "%s";
+    int rn = snprintf(NULL, 0, reqfmt, a->path, a->host, a->port, MB_VER, auth, strlen(body), body);
     if (rn < 0) { close(fd); *err = strdup("RPC format error"); return -1; }
     char *reqbuf = (char *)malloc((size_t)rn + 1);
     if (!reqbuf) { close(fd); *err = strdup("out of memory"); return -1; }
-    snprintf(reqbuf, (size_t)rn + 1,
-             "POST / HTTP/1.1\r\n"
-             "Host: %s:%d\r\n"
-             "User-Agent: mercabridge/%s\r\n"
-             "Content-Type: application/json\r\n"
-             "%s"
-             "Connection: close\r\n"
-             "Content-Length: %zu\r\n"
-             "\r\n"
-             "%s",
-             host, port, MB_VER, auth, strlen(body), body);
+    snprintf(reqbuf, (size_t)rn + 1, reqfmt, a->path, a->host, a->port, MB_VER, auth, strlen(body), body);
+    memset(auth, 0, sizeof auth);
     size_t off = 0;
     while (off < (size_t)rn) {
         int k = send(fd, reqbuf + off, (size_t)rn - off, MSG_NOSIGNAL);
@@ -1211,16 +1444,20 @@ static int http_post(const char *body, char **out, char **err, int *http_code, i
 
     size_t cap = 8192, len = 0;
     char *rb = (char *)malloc(cap);
+    if (!rb) { close(fd); *err = strdup("out of memory"); return -1; }
     time_t deadline = time(NULL) + timeout_s;
     int code = 0;
     for (;;) {
         if (atomic_load_explicit(&g_stop, memory_order_relaxed)) {
             free(rb); close(fd); *err = strdup("stopping"); return -1;
         }
+        if (gen && atomic_load_explicit(&g_node_gen, memory_order_relaxed) != gen) {
+            free(rb); close(fd); *err = strdup("node switched"); return -1;
+        }
         fd_set rf;
         FD_ZERO(&rf);
         FD_SET(fd, &rf);
-        struct timeval stv = {10, 0};
+        struct timeval stv = {1, 0};
         int r = select(fd + 1, &rf, NULL, NULL, &stv);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -1230,12 +1467,14 @@ static int http_post(const char *body, char **out, char **err, int *http_code, i
             if (time(NULL) > deadline) { free(rb); close(fd); *err = strdup("RPC timeout"); return -1; }
             continue;
         }
-        if (len + 65536 > cap) {
-            while (cap < len + 65536) {
+        if (len + 65537 > cap) {
+            while (cap < len + 65537) {
                 cap *= 2;
                 if (cap > 64u * 1024 * 1024) { free(rb); close(fd); *err = strdup("RPC response too large"); return -1; }
             }
-            rb = (char *)realloc(rb, cap);
+            char *nrb = (char *)realloc(rb, cap);
+            if (!nrb) { free(rb); close(fd); *err = strdup("out of memory"); return -1; }
+            rb = nrb;
         }
         int k = recv(fd, rb + len, 65536, 0);
         if (k <= 0) break;
@@ -1244,26 +1483,29 @@ static int http_post(const char *body, char **out, char **err, int *http_code, i
     close(fd);
     if (len < 5) { free(rb); *err = strdup("RPC empty response"); return -1; }
     rb[len] = 0;
-    if (sscanf(rb, "HTTP/1.1 %d", &code) != 1) { free(rb); *err = strdup("RPC bad status line"); return -1; }
+    if (sscanf(rb, "HTTP/1.%*d %d", &code) != 1) { free(rb); *err = strdup("RPC bad status line"); return -1; }
     *http_code = code;
     char *he = strstr(rb, "\r\n\r\n");
     if (!he) { free(rb); *err = strdup("RPC bad headers"); return -1; }
     char *bodyp = he + 4;
     int chunked = 0;
-    char *cl = strstr(rb, "Content-Length:");
-    char *te = strstr(rb, "Transfer-Encoding:");
+    char *cl = strcasestr(rb, "Content-Length:");
+    char *te = strcasestr(rb, "Transfer-Encoding:");
+    if (cl && cl > he) cl = NULL;
+    if (te && te > he) te = NULL;
     if (te && strstr(te, "chunked")) chunked = 1;
     if (!chunked) {
-        if (!cl) { free(rb); *err = strdup("RPC missing content-length"); return -1; }
-        size_t bl = (size_t)strtoul(cl + 15, NULL, 10);
+        size_t bl = cl ? (size_t)strtoul(cl + 15, NULL, 10) : len - (size_t)(bodyp - rb);
         if ((size_t)(bodyp - rb) + bl > len) { free(rb); *err = strdup("RPC short body"); return -1; }
         *out = (char *)malloc(bl + 1);
+        if (!*out) { free(rb); *err = strdup("out of memory"); return -1; }
         memcpy(*out, bodyp, bl);
         (*out)[bl] = 0;
         free(rb);
         return 0;
     }
     char *o = (char *)malloc(len + 1);
+    if (!o) { free(rb); *err = strdup("out of memory"); return -1; }
     size_t ol = 0;
     char *p = bodyp;
     for (;;) {
@@ -1273,10 +1515,11 @@ static int http_post(const char *body, char **out, char **err, int *http_code, i
         size_t sz = strtoul(p, NULL, 16);
         p = eol + 2;
         if (sz == 0) break;
-        if (ol + sz > len) break;
+        if (ol + sz > len || p + sz > rb + len) break;
         memcpy(o + ol, p, sz);
         ol += sz;
         p += sz + 2;
+        if (p > rb + len) break;
     }
     o[ol] = 0;
     *out = o;
@@ -1284,44 +1527,46 @@ static int http_post(const char *body, char **out, char **err, int *http_code, i
     return 0;
 }
 
-static int rpc_call(const char *method, const char *params, jnode **out_root, char **errmsg)
+// One JSON-RPC call to one node. Returns 0 (result in *out_root), -1 when the node did not answer, or -2 when it
+// answered with an error (reason in *errmsg either way). timeout_s 0 = poll_timeout.
+static int rpc_call_to(const nodeaddr_t *a, unsigned gen, int timeout_s, const char *method, const char *params,
+                       jnode **out_root, char **errmsg)
 {
+    if (!a || !a->host[0]) { *errmsg = strdup("no node"); return -1; }
+    if (timeout_s <= 0) timeout_s = cfg.poll_timeout;
     size_t blen = strlen(method) + strlen(params) + 64;
     char *body = (char *)malloc(blen);
     if (!body) { *errmsg = strdup("out of memory"); return -1; }
     snprintf(body, blen, "{\"id\":1,\"method\":\"%s\",\"params\":%s}", method, params);
     char *resp = NULL, *err = NULL;
     int http_code = 0;
-    int rc = http_post(body, &resp, &err, &http_code, cfg.poll_timeout);
+    int rc = http_post_to(a, body, &resp, &err, &http_code, timeout_s, gen);
     if (rc < 0) { free(body); *errmsg = err; return -1; }
     if (http_code == 401 || http_code == 403) {
         free(resp);
-        if (cfg.rpc_cookie[0]) {
+        resp = NULL;
+        if (!a->auth[0] && cfg.rpc_cookie[0]) { // the node may have written a new cookie: read it and try once more
             sleep(1);
-            rc = http_post(body, &resp, &err, &http_code, cfg.poll_timeout);
-            if (rc == 0 && (http_code == 401 || http_code == 403)) {
-                free(resp); free(body); *errmsg = strdup("RPC auth failed (cookie rotated twice?)"); return -1;
-            }
+            rc = http_post_to(a, body, &resp, &err, &http_code, timeout_s, gen);
             if (rc < 0) { free(body); *errmsg = err; return -1; }
+            if (http_code == 401 || http_code == 403) {
+                free(resp); free(body); *errmsg = strdup("RPC auth failed (cookie rotated twice?)"); return -2;
+            }
         } else {
-            free(body); *errmsg = strdup("RPC auth failed (401)"); return -1;
+            free(body); *errmsg = strdup("RPC auth failed (wrong login for this node)"); return -2;
         }
     }
     free(body);
-    if (http_code != 200) {
-        char e[256];
-        snprintf(e, sizeof e, "RPC http %d", http_code);
-        *errmsg = strdup(e);
-        free(resp);
-        return -1;
-    }
     jnode *root = (jnode *)calloc(1, sizeof *root);
     if (!root) { *errmsg = strdup("out of memory"); free(resp); return -1; }
     if (jn_parse(resp, root)) {
-        *errmsg = strdup("RPC bad JSON");
+        char e[64];
+        snprintf(e, sizeof e, http_code != 200 ? "RPC http %d" : "RPC bad JSON", http_code);
+        *errmsg = strdup(e);
         free(root); free(resp);
-        return -1;
+        return -2;
     }
+    // Errors come back with HTTP 500 (or 404 for an unknown method) and an error object: keep its message.
     jnode *e = jn_get(root, "error");
     if (e && e->t != JN_NULL) {
         char buf[512];
@@ -1330,11 +1575,292 @@ static int rpc_call(const char *method, const char *params, jnode **out_root, ch
         *errmsg = strdup(buf);
         jn_free_root(root);
         free(root); free(resp);
-        return -1;
+        return -2;
+    }
+    if (http_code != 200) {
+        char eb[64];
+        snprintf(eb, sizeof eb, "RPC http %d", http_code);
+        *errmsg = strdup(eb);
+        jn_free_root(root);
+        free(root); free(resp);
+        return -2;
     }
     *out_root = root;
     free(resp);
     return 0;
+}
+
+// Copies the node in use. Returns its index, or -1 when no node is in use.
+static int node_active(nodeaddr_t *a, unsigned *gen)
+{
+    pthread_mutex_lock(&g_nodel);
+    int i = g_active;
+    if (i >= 0 && a) *a = g_nodes[i].a;
+    if (gen) *gen = atomic_load_explicit(&g_node_gen, memory_order_relaxed);
+    pthread_mutex_unlock(&g_nodel);
+    return i;
+}
+
+// One call to the node in use (same return values as rpc_call_to).
+static int rpc_call(const char *method, const char *params, jnode **out_root, char **errmsg)
+{
+    nodeaddr_t a;
+    if (node_active(&a, NULL) < 0) { *errmsg = strdup("no node is answering"); return -1; }
+    return rpc_call_to(&a, 0, 0, method, params, out_root, errmsg);
+}
+
+// ---------------------------------------------------------------- nodes (main + backups), checks and switching
+
+static const char *node_role(int i, char *buf, size_t n)
+{
+    if (i == 0) snprintf(buf, n, "main");
+    else snprintf(buf, n, "backup %d", (unsigned char)i);
+    return buf;
+}
+
+// Picks the node to mine on (caller holds g_nodel): stay on the node in use until it has failed
+// NODE_FAIL_CHECKS checks in a row, then take the first healthy node of the list; go back to a node higher in
+// the list once it has passed NODE_RETURN_CHECKS checks in a row. Returns 1 when the node in use changed.
+static int node_evaluate_locked(void)
+{
+    int cur = g_active;
+    int leave = cur < 0 || g_nodes[cur].fails >= NODE_FAIL_CHECKS;
+    int pick = -1, before = cur >= 0;
+    int unchecked = 0; // at start: a node higher in the list has not been checked yet, so do not pick a lower one
+    for (int i = 0; i < g_nnodes; i++) {
+        if (i == cur) { before = 0; continue; }
+        node_t *n = &g_nodes[i];
+        if (cur < 0 && !n->checked && !n->bad_url) { unchecked = 1; break; }
+        if (!n->connected || !n->synced) continue;
+        if (leave || (before && n->good >= NODE_RETURN_CHECKS)) { pick = i; break; }
+    }
+    if (pick < 0 && cur < 0 && !unchecked) // nothing synced: at least talk to a node that answers
+        for (int i = 0; i < g_nnodes; i++)
+            if (g_nodes[i].connected) { pick = i; break; }
+    if (pick < 0 || pick == cur) return 0;
+    char r1[16], r2[16];
+    if (cur < 0) {
+        logf_("using node %s (%s)", g_nodes[pick].a.show, node_role(pick, r1, sizeof r1));
+    } else if (!leave) {
+        logf_("going back to node %s (%s): synced again for %d checks; leaving %s (%s)", g_nodes[pick].a.show,
+              node_role(pick, r2, sizeof r2), NODE_RETURN_CHECKS, g_nodes[cur].a.show, node_role(cur, r1, sizeof r1));
+    } else {
+        logf_("switching node: %s (%s, %s) -> %s (%s)", g_nodes[cur].a.show, node_role(cur, r1, sizeof r1),
+              g_nodes[cur].err[0] ? g_nodes[cur].err : "not answering", g_nodes[pick].a.show,
+              node_role(pick, r2, sizeof r2));
+    }
+    g_active = pick;
+    if (cur >= 0) g_node_switches++;
+    atomic_fetch_add_explicit(&g_node_gen, 1, memory_order_relaxed);
+    return 1;
+}
+
+// Stores the result of one health check of node i (dropped if the slot has been given another URL meanwhile).
+static void node_record(int i, unsigned ver, int connected, int synced, double ms, long long blocks,
+                        long long headers, int peers, const char *chain, const char *why)
+{
+    pthread_mutex_lock(&g_nodel);
+    if (i >= g_nnodes || g_nodes[i].ver != ver) { pthread_mutex_unlock(&g_nodel); return; }
+    node_t *n = &g_nodes[i];
+    char role[16];
+    node_role(i, role, sizeof role);
+    if (n->checked && n->connected && !connected)
+        logf_("node %s (%s) is not answering: %s", n->a.show, role, why && why[0] ? why : "?");
+    else if (n->checked && !n->connected && connected)
+        logf_("node %s (%s) is answering again", n->a.show, role);
+    if (connected && n->checked && n->connected && n->synced && !synced)
+        logf_("node %s (%s) is not ready to mine on: %s", n->a.show, role, why && why[0] ? why : "?");
+    else if (connected && synced && n->checked && (!n->synced || !n->connected))
+        logf_("node %s (%s) is synced", n->a.show, role);
+    n->checked = 1;
+    n->connected = connected;
+    n->synced = connected && synced;
+    n->latency_ms = ms;
+    if (connected) {
+        n->blocks = blocks;
+        n->headers = headers;
+        n->peers = peers;
+        if (chain && chain[0]) snprintf(n->chain, sizeof n->chain, "%s", chain);
+    }
+    snprintf(n->err, sizeof n->err, "%s", why ? why : "");
+    if (n->synced) {
+        n->good++;
+        n->fails = 0;
+    } else {
+        n->good = 0;
+        n->fails++;
+    }
+    node_evaluate_locked();
+    pthread_mutex_unlock(&g_nodel);
+}
+
+static long long jn_ll(jnode *o, const char *k, long long dflt)
+{
+    jnode *v = o ? jn_get(o, k) : NULL;
+    return v && v->t == JN_NUM && v->s ? strtoll(v->s, NULL, 10) : dflt;
+}
+
+// One health check: getblockchaininfo (initial block download, blocks vs headers, chain) and getconnectioncount
+// (a mainnet node with no peers refuses getblocktemplate).
+static void node_check(int i, unsigned ver, const nodeaddr_t *a)
+{
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    jnode *root = NULL;
+    char *err = NULL;
+    int rc = rpc_call_to(a, 0, NODE_CALL_TIMEOUT, "getblockchaininfo", "[]", &root, &err);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    if (rc < 0) {
+        char why[120];
+        const char *e = err ? err : "?";
+        if (!strncmp(e, "RPC connect failed: ", 20)) e += 20;
+        if (!strncmp(e, "RPC error: ", 11)) e += 11;
+        snprintf(why, sizeof why, "%s", e);
+        node_record(i, ver, rc == -2, 0, ms, -1, -1, -1, "", why);
+        free(err);
+        return;
+    }
+    jnode *res = jn_get(root, "result");
+    long long blocks = jn_ll(res, "blocks", -1), headers = jn_ll(res, "headers", -1);
+    jnode *ibdn = res ? jn_get(res, "initialblockdownload") : NULL;
+    int ibd = ibdn && ibdn->t == JN_BOOL && ibdn->b;
+    char chain[16] = "";
+    jnode *ch = res ? jn_get(res, "chain") : NULL;
+    if (ch && ch->t == JN_STR && ch->s) snprintf(chain, sizeof chain, "%s", ch->s);
+    jn_free_root(root);
+    free(root);
+    root = NULL;
+
+    int peers = -1;
+    rc = rpc_call_to(a, 0, NODE_CALL_TIMEOUT, "getconnectioncount", "[]", &root, &err);
+    if (rc == 0) {
+        jnode *r = jn_get(root, "result");
+        if (r && r->t == JN_NUM && r->s) peers = atoi(r->s);
+        jn_free_root(root);
+        free(root);
+    } else {
+        free(err); // an older node without the call: peers stay unknown
+        if (rc == -1) { node_record(i, ver, 0, 0, ms, -1, -1, -1, "", "stopped answering"); return; }
+    }
+
+    char why[120] = "";
+    int synced = 1;
+    if (ibd) {
+        synced = 0;
+        snprintf(why, sizeof why, "initial block download (block %lld of %lld)", blocks, headers);
+    } else if (peers == 0 && !strcmp(chain, "main")) {
+        synced = 0;
+        snprintf(why, sizeof why, "no peers");
+    } else if (blocks >= 0 && headers >= 0 && headers - blocks > 2) {
+        synced = 0;
+        snprintf(why, sizeof why, "behind (block %lld of %lld)", blocks, headers);
+    }
+    node_record(i, ver, 1, synced, ms, blocks, headers, peers, chain, why);
+}
+
+// One thread per slot of the node list; an empty slot just waits.
+static void *node_probe_thread(void *arg)
+{
+    int i = (int)(intptr_t)arg;
+    while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
+        nodeaddr_t a;
+        unsigned ver = 0;
+        int use = 0;
+        pthread_mutex_lock(&g_nodel);
+        if (i < g_nnodes && g_nodes[i].used && !g_nodes[i].bad_url) {
+            a = g_nodes[i].a;
+            ver = g_nodes[i].ver;
+            use = 1;
+        }
+        pthread_mutex_unlock(&g_nodel);
+        if (use) node_check(i, ver, &a);
+        for (int t = 0; t < NODE_PROBE_S * 10 && !atomic_load_explicit(&g_stop, memory_order_relaxed); t++) {
+            usleep(100000);
+            pthread_mutex_lock(&g_nodel);
+            int changed = !(i < g_nnodes && g_nodes[i].used && g_nodes[i].ver == ver);
+            pthread_mutex_unlock(&g_nodel);
+            if (changed && (use || i < g_nnodes)) break; // a new URL in this slot: check it now
+        }
+    }
+    return NULL;
+}
+
+// Sets the node list: the main node first, then the backups in order. What is known about a node that stays in
+// the list is kept, and so is the node in use if it stays.
+static void nodes_set(const char *main_url, char backups[][256], int nb)
+{
+    const char *urls[MAX_NODES];
+    int n = 0;
+    if (main_url && main_url[0]) urls[n++] = main_url;
+    for (int i = 0; i < nb && n < MAX_NODES; i++) {
+        if (!backups[i][0]) continue;
+        int dup = 0;
+        for (int k = 0; k < n; k++)
+            if (!strcmp(urls[k], backups[i])) dup = 1;
+        if (!dup) urls[n++] = backups[i];
+    }
+    pthread_mutex_lock(&g_nodel);
+    node_t old[MAX_NODES];
+    int oldn = g_nnodes;
+    memcpy(old, g_nodes, sizeof old);
+    char cur_url[256] = "";
+    if (g_active >= 0) snprintf(cur_url, sizeof cur_url, "%s", g_nodes[g_active].url);
+    memset(g_nodes, 0, sizeof g_nodes);
+    g_nnodes = 0;
+    int was_active = g_active >= 0;
+    g_active = -1;
+    for (int k = 0; k < n; k++) {
+        node_t *nd = &g_nodes[g_nnodes];
+        int found = 0;
+        for (int o = 0; o < oldn; o++)
+            if (old[o].used && !strcmp(old[o].url, urls[k])) { *nd = old[o]; found = 1; break; }
+        if (!found) {
+            nd->used = 1;
+            snprintf(nd->url, sizeof nd->url, "%s", urls[k]);
+            nd->ver = ++g_node_ver;
+            nd->peers = -1;
+            nd->blocks = nd->headers = -1;
+            char e[120];
+            if (node_parse_url(urls[k], &nd->a, e, sizeof e) < 0) {
+                nd->bad_url = 1;
+                snprintf(nd->err, sizeof nd->err, "%s", e);
+                snprintf(nd->a.show, sizeof nd->a.show, "(node %d)", g_nnodes + 1);
+                logf_("node %d: %s", g_nnodes + 1, e);
+            }
+        }
+        if (cur_url[0] && !strcmp(nd->url, cur_url)) g_active = g_nnodes;
+        g_nnodes++;
+    }
+    if (was_active && g_active < 0) atomic_fetch_add_explicit(&g_node_gen, 1, memory_order_relaxed);
+    node_evaluate_locked();
+    pthread_mutex_unlock(&g_nodel);
+}
+
+// The other nodes that answer (for offering a found block when the node in use does not answer), in list order.
+static int nodes_others(int skip, nodeaddr_t *out)
+{
+    int n = 0;
+    pthread_mutex_lock(&g_nodel);
+    for (int i = 0; i < g_nnodes; i++)
+        if (i != skip && g_nodes[i].connected && !g_nodes[i].bad_url) out[n++] = g_nodes[i].a;
+    pthread_mutex_unlock(&g_nodel);
+    return n;
+}
+
+// Snapshot of the node list for screens and metrics.
+static int nodes_copy(node_t *out, int *active)
+{
+    pthread_mutex_lock(&g_nodel);
+    int n = g_nnodes;
+    memcpy(out, g_nodes, sizeof(node_t) * (size_t)n);
+    if (active) *active = g_active;
+    pthread_mutex_unlock(&g_nodel);
+    for (int i = 0; i < n; i++) {
+        memset(out[i].url, 0, sizeof out[i].url);   // logins stay out of every copy
+        memset(out[i].a.auth, 0, sizeof out[i].a.auth);
+    }
+    return n;
 }
 
 // ---------------------------------------------------------------- block submission (verifier side)
@@ -1385,10 +1911,27 @@ static void submit_block2(job_t *j, conn_t *c, const uint8_t *en1, const uint8_t
     int accepted = 0;
     jnode *root = NULL;
     char *err = NULL;
-    if (rpc_call("submitblock", params, &root, &err) < 0) {
-        logf_("submitblock RPC failed: %s", err);
+    nodeaddr_t na;
+    int ai = node_active(&na, NULL);
+    int rc = ai >= 0 ? rpc_call_to(&na, 0, 0, "submitblock", params, &root, &err) : -1;
+    if (ai < 0 && !err) err = strdup("no node is answering");
+    if (rc == -1) {
+        // The node in use did not answer: offer the block to every other node that answers, in list order.
+        nodeaddr_t others[MAX_NODES];
+        int no = nodes_others(ai, others);
+        for (int k = 0; k < no && rc == -1; k++) {
+            logf_("submitblock: node in use did not answer (%s), sending the block to %s", err ? err : "?",
+                  others[k].show);
+            free(err);
+            err = NULL;
+            rc = rpc_call_to(&others[k], 0, 0, "submitblock", params, &root, &err);
+        }
+    }
+    if (rc < 0) {
+        logf_("submitblock RPC failed: %s", err ? err : "?");
+        // a node that answered with an error says why; a node that did not answer is "rpc error"
+        add_rej_other(rc == -2 && err ? (strncmp(err, "RPC error: ", 11) ? err : err + 11) : "rpc error");
         free(err);
-        add_rej_other("rpc error");
     } else {
         jnode *res = jn_get(root, "result");
         if (res && res->t == JN_NULL) {
@@ -1429,9 +1972,11 @@ static void submit_block2(job_t *j, conn_t *c, const uint8_t *en1, const uint8_t
 
     pthread_mutex_lock(&g_wkl);
     if (c && c->wk) {
-        c->wk->blocks++;
-        c->wk->last_block = time(NULL);
-        if (accepted) c->wk->accepted++;
+        c->wk->blocks++; // submitted (mca_blocks_mined)
+        if (accepted) {  // the screens count a block only when the node took it
+            c->wk->accepted++;
+            c->wk->last_block = time(NULL);
+        }
     }
     pthread_mutex_unlock(&g_wkl);
 
@@ -1633,7 +2178,7 @@ static const double VDT[] = {1.0, 0.5, 0.25, 0.15, 0.10, 0.05, 0.05};
 // window 0; a clean job push also restarts it (see push_job).
 static void vardiff_eval(conn_t *c)
 {
-    if (!cfg.var_diff) return;
+    if (!cfg.var_diff || atomic_load_explicit(&g_solo, memory_order_relaxed)) return;
     if (!c->authorized || !c->subscribed || c->fixed || c->dead) return;
     if (c->vd_t0 == 0) return; // tracker not (re)started
 
@@ -1661,6 +2206,15 @@ static void vardiff_eval(conn_t *c)
             ndiff = c->diff * ratio;
             changed = 1;
         }
+        // 2b. Far too few shares: once 7 were due, fewer than 15% of them have come (none at all, as a rule, when
+        // the starting difficulty is far too high for the rig). Do not wait for the window to end: a rig on a
+        // difficulty ten times too high would otherwise take minutes to tune, and a slow one would hit the idle
+        // timeout first and start again from the top.
+        double due = duration * cfg.shares_per_min;
+        if (!changed && c->diff > cfg.min_share_diff && due >= 7.0 && (double)shares <= due * 0.15) {
+            ndiff = c->diff * (ratio > 0.1 ? ratio : 0.1);
+            changed = 1;
+        }
         // 3. Window elapsed: lower bound, or clear the window.
         if (!changed && duration >= (double)window) {
             if ((double)shares <= (double)window * cfg.shares_per_min * (1.0 - tol)) {
@@ -1681,6 +2235,11 @@ static void vardiff_eval(conn_t *c)
     c->vd_widx = 0;
     c->vd_t0 = now;
     atomic_store_explicit(&c->vd_shares, 0, memory_order_relaxed);
+    if (c->wk) {
+        pthread_mutex_lock(&g_wkl);
+        c->wk->tuned_diff = c->diff;
+        pthread_mutex_unlock(&g_wkl);
+    }
 
     char line[256];
     snprintf(line, sizeof line,
@@ -1688,21 +2247,32 @@ static void vardiff_eval(conn_t *c)
     pthread_mutex_lock(&c->wlock);
     conn_send_nolock(c, line);
     pthread_mutex_unlock(&c->wlock);
-    logf_("vardiff: worker %s diff %.9e (rate %.2f/min, ratio %.2f)",
-          c->worker[0] ? c->worker : "-", c->diff, share_rate, ratio);
+    if (cfg.var_diff_stats)
+        logf_("vardiff: worker %s diff %.9e (rate %.2f/min, ratio %.2f)",
+              c->worker[0] ? c->worker : "-", c->diff, share_rate, ratio);
 }
 
 // ---------------------------------------------------------------- handlers
 
-static void handle_subscribe(conn_t *c, const char *rid)
+static void handle_subscribe(conn_t *c, const char *rid, jnode *root)
 {
+    jnode *p = jn_get(root, "params");
+    jnode *ag = p && p->t == JN_ARR ? jn_at(p, 0) : NULL;
+    if (ag && ag->t == JN_STR && ag->s) {
+        size_t i = 0;
+        for (; ag->s[i] && i < sizeof c->agent - 1; i++) {
+            char ch = ag->s[i];
+            c->agent[i] = (ch >= 32 && ch < 127 && ch != '"' && ch != '\\') ? ch : '_';
+        }
+        c->agent[i] = 0;
+    }
     uint8_t r[EN1_SZ];
     if (getrandom(r, EN1_SZ, 0) != (ssize_t)EN1_SZ)
         for (int i = 0; i < EN1_SZ; i++) r[i] = (uint8_t)(rand() & 0xff);
     memcpy(c->en1, r, EN1_SZ);
     bin2hex(c->en1, EN1_SZ, c->en1hex);
     c->subscribed = 1;
-    c->last_any = time(NULL);
+    atomic_store_explicit(&c->last_any, (long long)time(NULL), memory_order_relaxed);
     c->vd_t0 = time(NULL);
     c->vd_widx = 0;
     atomic_store_explicit(&c->vd_shares, 0, memory_order_relaxed);
@@ -1758,19 +2328,29 @@ static void handle_authorize(conn_t *c, const char *rid, jnode *root)
     }
     c->worker[n] = 0;
     worker_split(c->worker, c->worker, sizeof c->worker, c->wallet, sizeof c->wallet);
-    c->authorized = 1;
+    worker_t *wk = worker_get(c->worker);
+    // The screen and metrics threads read these fields of every connection in the list: change them under its lock.
+    pthread_mutex_lock(&g_conl_lock);
     if (pwdiff > 0) {
         c->prev_diff = c->diff;
         c->diff = pwdiff < cfg.min_share_diff ? cfg.min_share_diff : pwdiff;
         c->fixed = 1;
     }
-    c->wk = worker_get(c->worker);
+    c->wk = wk;
     if (c->wk) {
         pthread_mutex_lock(&g_wkl);
         c->wk->ip = c->ip;
+        // A rig that was here before starts on the difficulty auto-tune had found for it, not from the top again.
+        if (!c->fixed && cfg.var_diff && c->wk->tuned_diff > 0) {
+            c->prev_diff = c->diff;
+            c->diff = c->wk->tuned_diff < cfg.min_share_diff ? cfg.min_share_diff : c->wk->tuned_diff;
+        }
         c->wk->diff = c->diff;
+        if (c->agent[0]) snprintf(c->wk->agent, sizeof c->wk->agent, "%s", c->agent);
         pthread_mutex_unlock(&g_wkl);
     }
+    c->authorized = 1;
+    pthread_mutex_unlock(&g_conl_lock);
     conn_reply(c, rid, "true");
     logf_("worker %s: authorized", c->worker);
 
@@ -1925,7 +2505,7 @@ static int handle_object(conn_t *c, const char *obj)
     id_to_str(id, rid, sizeof rid);
     jnode *m = jn_get(&root, "method");
     if (m && m->t == JN_STR) {
-        if (!strcmp(m->s, "mining.subscribe")) handle_subscribe(c, rid);
+        if (!strcmp(m->s, "mining.subscribe")) handle_subscribe(c, rid, &root);
         else if (!strcmp(m->s, "mining.authorize")) handle_authorize(c, rid, &root);
         else if (!strcmp(m->s, "mining.submit")) handle_submit(c, rid, &root);
         else if (!strcmp(m->s, "mining.suggest_difficulty")) handle_suggest_difficulty(c, rid, &root);
@@ -2000,7 +2580,7 @@ static int conn_read(conn_t *c)
     }
     if (k == 0) return 1; // peer closed
     c->last_rx = time(NULL);
-    c->last_any = time(NULL);
+    atomic_store_explicit(&c->last_any, (long long)time(NULL), memory_order_relaxed);
     if (conn_rbuf_append(c, tmp, (size_t)k) < 0) {
         logf_("worker %s: input buffer overflow, closing", c->worker[0] ? c->worker : "-");
         return 1;
@@ -2066,6 +2646,11 @@ static void conn_accept(int fd, const struct sockaddr_in *sa)
     }
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+    // Probe a silent rig after 60 s, then every 15 s; 4 unanswered probes (2 minutes in all) close the connection.
+    int kidle = 60, kintvl = 15, kcnt = 4;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &kidle, sizeof kidle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kintvl, sizeof kintvl);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kcnt, sizeof kcnt);
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     conn_t *c = conn_new(fd, sa->sin_addr.s_addr);
     if (!c) { close(fd); return; }
@@ -2077,7 +2662,7 @@ static void conn_accept(int fd, const struct sockaddr_in *sa)
 static void close_conn(conn_t *c)
 {
     c->dead = 1;
-    if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+    conn_close_fd(c);
 }
 
 // ---------------------------------------------------------------- job publishing
@@ -2152,177 +2737,599 @@ static void uptime_str(time_t secs, char *out, size_t cap)
     else             snprintf(out, cap, "%ds", s);
 }
 
-// H/s over the trailing `minutes` of the per-minute work ring.
-static double worker_rate_win(const worker_t *w, uint32_t nowmin, int minutes, double secs)
+
+// Short duration for table cells: 5s, 1m05s, 2h03m, 2d03h.
+static void short_dur(time_t secs, char *out, size_t cap)
 {
-    double tot = 0;
-    for (int i = 0; i < 1440; i++) {
-        if (!w->w24[i].t) continue;
-        if (nowmin - w->w24[i].t < (uint32_t)minutes) tot += w->w24[i].work;
-    }
-    return secs > 0 ? tot / secs : 0;
+    if (secs < 0) secs = 0;
+    if (secs >= 172800) snprintf(out, cap, "%dd%02dh", (int)(secs / 86400), (int)((secs % 86400) / 3600));
+    else if (secs >= 3600) snprintf(out, cap, "%dh%02dm", (int)(secs / 3600), (int)((secs % 3600) / 60));
+    else if (secs >= 60) snprintf(out, cap, "%dm%02ds", (int)(secs / 60), (int)(secs % 60));
+    else snprintf(out, cap, "%ds", (int)secs);
 }
 
-// Hoosat-compatible work table (stdout when print_stats, log file when
-// log_stats). Column 1 is the all-time average (diff_acc * 2^32 / uptime).
-static void print_stats(void)
+// ---------------------------------------------------------------- stats snapshot
+
+// One row of the rig table.
+typedef struct {
+    char name[48];
+    char miner[32];
+    double diff;
+    double r10, r1, r24;          // H/s over 10 min, 1 h, 24 h
+    uint64_t acc, stale, inv, blocks;
+    time_t since_share;           // seconds since the last share
+    time_t online;                // seconds since the rig first connected (-1 = not shown)
+    int conns;
+    int quiet, bad, offline, fee;
+} srow_t;
+
+// Everything the screens show, taken in one go.
+typedef struct {
+    srow_t *rows;                 // rigs sorted by name, then the "Miner dev fee" row when there is one
+    int nrows;
+    srow_t all;
+    int nrig;                     // rigs with a share in the last 10 minutes
+    double net_rate, net_diff, ours;
+    unsigned long long height;
+    double exp_blk;
+    uint64_t found;               // blocks the node accepted
+    time_t last_blk;
+    char last_who[48];
+    uint64_t rd, ri, ro;          // blocks the node refused: duplicate, inconclusive, other
+    char oth[512];
+    const char *unit;
+    double div;
+    node_t nodes[MAX_NODES];
+    int nnodes, active;
+    time_t now;
+} snap_t;
+
+static int srow_cmp(const void *a, const void *b)
 {
+    const srow_t *x = (const srow_t *)a, *y = (const srow_t *)b;
+    return strcmp(x->name, y->name);
+}
+
+static void snap_collect(snap_t *s)
+{
+    memset(s, 0, sizeof *s);
     time_t now = time(NULL);
-    worker_t *wks[2048];
-    int nw = 0;
-    pthread_mutex_lock(&g_wkl);
-    for (worker_t *w = g_wk; w && nw < 2048; w = w->next) wks[nw++] = w;
-    pthread_mutex_unlock(&g_wkl);
-
-    for (int i = 1; i < nw; i++)
-        for (int j = i; j > 0 && strcmp(wks[j - 1]->label, wks[j]->label) > 0; j--) {
-            worker_t *t = wks[j - 1];
-            wks[j - 1] = wks[j];
-            wks[j] = t;
-        }
-
+    s->now = now;
     uint32_t nowmin = (uint32_t)(now / 60);
-    size_t capsz = (size_t)2048 * 192 + 4096;
-    char *out = (char *)malloc(capsz);
-    if (!out) return;
-    size_t n = 0;
 
-    #define APPEND(...) do { \
-        if (n < capsz) { \
-            int rn = snprintf(out + n, capsz - n, __VA_ARGS__); \
-            if (rn > 0) { n += (size_t)rn; if (n > capsz) n = capsz; } \
-        } \
-    } while (0)
+    // live connections per worker and their difficulty now
+    pthread_mutex_lock(&g_conl_lock);
+    pthread_mutex_lock(&g_wkl);
+    for (worker_t *w = g_wk; w; w = w->next) w->conns = 0;
+    for (conn_t *c = g_conl; c; c = c->next)
+        if (!c->dead && c->authorized && c->wk) {
+            c->wk->conns++;
+            c->wk->diff = c->diff;
+        }
+    pthread_mutex_unlock(&g_wkl);
+    pthread_mutex_unlock(&g_conl_lock);
 
-    // Layout: the summary first (what the bridge and the network are doing, what to expect, blocks), then one
-    // row per rig and a totals row. One unit for the whole table, named once in the heading; numbers are
-    // right-aligned with the same decimals down a column; a "!" is printed only where a row needs a look.
-    double net_rate, net_diff;
     pthread_mutex_lock(&g_statl);
-    net_rate = g_net_rate;
-    net_diff = g_net_diff;
+    s->net_rate = g_net_rate;
+    s->net_diff = g_net_diff;
     pthread_mutex_unlock(&g_statl);
+    s->height = atomic_load_explicit(&g_net_height, memory_order_relaxed);
 
-    // pass 1: totals (rigs and the miners' dev fee logins), to choose the unit
-    double t10 = 0, t1 = 0, t24 = 0, f10 = 0, f1 = 0, f24 = 0, exp_blk = 0;
-    uint64_t ta = 0, tst = 0, tin = 0, tb = 0, fa = 0, fst = 0, fin = 0, fb = 0;
-    int nrig = 0, nfee = 0;
-    time_t last_blk = 0, fee_last = 0;
-    char last_who[32] = "";
-    double *r10 = (double *)calloc((size_t)nw + 1, sizeof(double) * 3);
-    if (!r10) { free(out); return; }
-    double *r1 = r10 + nw, *r24 = r10 + 2 * (size_t)nw; // three arrays in one block
-    for (int i = 0; i < nw; i++) {
-        worker_t *w = wks[i];
+    pthread_mutex_lock(&g_wkl);
+    int nw = 0;
+    for (worker_t *w = g_wk; w; w = w->next) nw++;
+    s->rows = (srow_t *)calloc((size_t)nw + 1, sizeof(srow_t));
+    srow_t fee;
+    memset(&fee, 0, sizeof fee);
+    snprintf(fee.name, sizeof fee.name, "Miner dev fee");
+    fee.online = -1;
+    fee.fee = 1;
+    int nfee = 0;
+    time_t fee_last = 0;
+    for (worker_t *w = g_wk; w && s->rows; w = w->next) {
         char nm[32];
         worker_show(w->label, nm, sizeof nm);
+        s->exp_blk += w->exp_blk;
+        s->found += w->accepted;
+        if (w->last_block > s->last_blk) {
+            s->last_blk = w->last_block;
+            snprintf(s->last_who, sizeof s->last_who, "%s", nm);
+        }
+        if (now - w->last_active > 86400) continue;                      // gone for a day: off the table
+        if (cfg.remove_disconnected && w->conns == 0) continue;          // or as soon as it disconnects
         double age = (double)(now - w->t_start);
         if (age < 60) age = 60;
-        r10[i] = worker_rate_win(w, nowmin, 10, age < 600 ? age : 600.0);
-        r1[i] = worker_rate_win(w, nowmin, 60, age < 3600 ? age : 3600.0);
-        r24[i] = worker_rate_win(w, nowmin, 1440, age < 86400 ? age : 86400.0);
-        exp_blk += w->exp_blk;
-        if (w->last_block > last_blk) {
-            last_blk = w->last_block;
-            snprintf(last_who, sizeof last_who, "%s", nm);
+        double t10 = 0, t1 = 0, t24 = 0;
+        uint64_t ra = 0, rs = 0, ri = 0;
+        for (int i = 0; i < 1440; i++) {
+            const wmin_t *m = &w->w24[i];
+            if (!m->t) continue;
+            uint32_t ago = nowmin - m->t;
+            if (ago < 10) t10 += m->work;
+            if (ago < 60) t1 += m->work;
+            if (ago < 1440) { t24 += m->work; ra += m->acc; rs += m->stale; ri += m->inv; }
         }
-        if (now - w->last_active > 86400) continue; // gone for a day: off the table
-        if (!strncmp(nm, "devfee-", 7)) {
+        srow_t r;
+        memset(&r, 0, sizeof r);
+        r.r10 = t10 / (age < 600 ? age : 600.0);
+        r.r1 = t1 / (age < 3600 ? age : 3600.0);
+        r.r24 = t24 / (age < 86400 ? age : 86400.0);
+        if (cfg.rolling_stats) { r.acc = ra; r.stale = rs; r.inv = ri; }
+        else { r.acc = w->acc; r.stale = w->stale + w->dup; r.inv = w->invalid; }
+        r.blocks = w->accepted;
+        r.conns = w->conns;
+        if (!strncmp(nm, "devfee-", 7)) { // miners' own dev fee logins: one row
             nfee++;
-            f10 += r10[i]; f1 += r1[i]; f24 += r24[i];
-            fa += w->acc; fst += w->stale + w->dup; fin += w->invalid; fb += w->blocks;
+            fee.r10 += r.r10; fee.r1 += r.r1; fee.r24 += r.r24;
+            fee.acc += r.acc; fee.stale += r.stale; fee.inv += r.inv; fee.blocks += r.blocks;
+            fee.conns += r.conns;
             if (w->last_active > fee_last) fee_last = w->last_active;
-        } else {
-            if (now - w->last_active <= 600) nrig++;
-            t10 += r10[i]; t1 += r1[i]; t24 += r24[i];
-            ta += w->acc; tst += w->stale + w->dup; tin += w->invalid; tb += w->blocks;
+            continue;
         }
+        if (w->conns > 1) snprintf(r.name, sizeof r.name, "%s (x%d)", nm, w->conns);
+        else snprintf(r.name, sizeof r.name, "%s", nm);
+        snprintf(r.miner, sizeof r.miner, "%s", w->agent[0] ? w->agent : "-");
+        char *mu = strstr(r.miner, "-MULTI"); // "SRBMiner-MULTI/3.8.4" -> "SRBMiner/3.8.4": fits the column
+        if (mu) memmove(mu, mu + 6, strlen(mu + 6) + 1);
+        r.diff = w->diff;
+        r.since_share = now - w->last_active;
+        r.online = now - w->t_start;
+        r.offline = w->conns == 0;
+        // On solo difficulty a rig only reports blocks: no shares for hours is normal there, not a warning,
+        // and a rig counts as online while it is connected.
+        int solo = atomic_load_explicit(&g_solo, memory_order_relaxed);
+        r.quiet = !solo && r.since_share > 120;
+        r.bad = r.inv * 100 > r.acc + r.inv;
+        if (solo ? !r.offline : r.since_share <= 600) s->nrig++;
+        s->rows[s->nrows++] = r;
     }
-    double all1 = t1 + f1, top = t10 + f10 > all1 ? t10 + f10 : all1;
-    const char *unit = top >= 1e9 ? "GH/s" : top >= 1e6 ? "MH/s" : top >= 1e3 ? "kH/s" : "H/s";
-    double div = top >= 1e9 ? 1e9 : top >= 1e6 ? 1e6 : top >= 1e3 ? 1e3 : 1.0;
-    char s1[64], s2[64], s3[64];
+    pthread_mutex_unlock(&g_wkl);
+    if (s->rows) qsort(s->rows, (size_t)s->nrows, sizeof(srow_t), srow_cmp);
+    if (nfee && s->rows) {
+        fee.since_share = now - fee_last;
+        fee.bad = fee.inv * 100 > fee.acc + fee.inv;
+        snprintf(fee.miner, sizeof fee.miner, "-");
+        s->rows[s->nrows++] = fee;
+    }
+    srow_t *a = &s->all;
+    snprintf(a->name, sizeof a->name, "All");
+    a->online = -1;
+    a->since_share = -1;
+    for (int i = 0; i < s->nrows; i++) {
+        srow_t *r = &s->rows[i];
+        a->r10 += r->r10; a->r1 += r->r1; a->r24 += r->r24;
+        a->acc += r->acc; a->stale += r->stale; a->inv += r->inv; a->blocks += r->blocks;
+        a->conns += r->conns;
+    }
+    s->ours = a->r1;
+    double top = a->r10 > a->r1 ? a->r10 : a->r1;
+    s->unit = top >= 1e9 ? "GH/s" : top >= 1e6 ? "MH/s" : top >= 1e3 ? "kH/s" : "H/s";
+    s->div = top >= 1e9 ? 1e9 : top >= 1e6 ? 1e6 : top >= 1e3 ? 1e3 : 1.0;
 
-    // summary
-    uptime_str(g_start ? now - g_start : 0, s1, sizeof s1);
-    hash_str(all1, s2, sizeof s2);
-    APPEND("\nmercabridge %s | up %s | height %llu | %d rig%s online | %s over 1 h", MB_VER, s1,
-           (unsigned long long)atomic_load_explicit(&g_net_height, memory_order_relaxed), nrig, nrig == 1 ? "" : "s", s2);
-    if (net_rate > 0) APPEND(" | %.1f%% of the network", 100.0 * all1 / net_rate);
-    APPEND("\n\n");
-    hash_str(net_rate, s1, sizeof s1);
-    APPEND("Network   %s | difficulty %.6g", s1, net_diff);
-    if (net_rate > 0 && net_diff > 0) {
-        uptime_str((time_t)(net_diff * 4294967296.0 / net_rate), s2, sizeof s2);
-        APPEND(" | a block about every %s", s2);
+    pthread_mutex_lock(&g_rejl);
+    s->rd = g_rej_dup;
+    s->ri = g_rej_inconcl;
+    for (int i = 0; i < 16; i++) {
+        if (!g_rej_other[i].n) continue;
+        s->ro += g_rej_other[i].n;
+        size_t ol = strlen(s->oth);
+        snprintf(s->oth + ol, sizeof s->oth - ol, ", %.47s %llu", g_rej_other[i].reason,
+                 (unsigned long long)g_rej_other[i].n);
     }
-    APPEND("\n");
-    if (all1 > 0 && net_diff > 0) {
-        uptime_str((time_t)(net_diff * 4294967296.0 / all1), s2, sizeof s2);
-        APPEND("Expected  a block about every %s at the 1 h rate | %.1f expected since the start, %llu found\n", s2, exp_blk,
-               (unsigned long long)(tb + fb));
+    pthread_mutex_unlock(&g_rejl);
+    s->nnodes = nodes_copy(s->nodes, &s->active);
+}
+
+static void snap_free(snap_t *s)
+{
+    free(s->rows);
+    s->rows = NULL;
+}
+
+// ---------------------------------------------------------------- styled text (screens and the stats table)
+
+// Colour coding, as in the FKFC Hoosat bridge: green = fine, yellow = worth a look, red = needs attention,
+// dim = not in use, cyan = headings and explanations.
+enum { S_NONE, S_BOLD, S_DIM, S_RED, S_BRED, S_GREEN, S_BGREEN, S_YELLOW, S_BYELLOW, S_CYAN, S_BCYAN, S_REV, S_N };
+static const char *const SGR[S_N] = { "", "1", "2", "31", "1;31", "32", "1;32", "33", "1;33", "36", "1;36", "7" };
+
+// One line of plain ASCII text with a style per character.
+#define SL_MAX 512
+typedef struct {
+    int n;
+    char c[SL_MAX];
+    unsigned char st[SL_MAX];
+} sline_t;
+
+static void sl_add(sline_t *l, int st, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void sl_add(sline_t *l, int st, const char *fmt, ...)
+{
+    char tmp[SL_MAX + 1];
+    va_list ap;
+    va_start(ap, fmt);
+    int k = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (k < 0) return;
+    for (int i = 0; tmp[i] && l->n < SL_MAX; i++) {
+        unsigned char ch = (unsigned char)tmp[i];
+        l->c[l->n] = (ch >= 32 && ch < 127) ? (char)ch : ' ';
+        l->st[l->n] = (unsigned char)st;
+        l->n++;
+    }
+}
+
+// A dim rule across width columns (120 when width <= 0).
+static void sl_rule(sline_t *l, int width)
+{
+    int w = width > 0 ? width : 120;
+    if (w > SL_MAX) w = SL_MAX;
+    for (int i = 0; i < w && l->n < SL_MAX; i++) {
+        l->c[l->n] = '-';
+        l->st[l->n] = S_DIM;
+        l->n++;
+    }
+}
+
+// A table cell: cut (ending in ~) or padded to w columns.
+static void sl_cell(sline_t *l, int st, const char *s, int w, int right)
+{
+    int len = (int)strlen(s);
+    if (len > w) sl_add(l, st, "%.*s~", w > 1 ? w - 1 : 0, s);
+    else if (right) sl_add(l, st, "%*s", w, s);
+    else sl_add(l, st, "%-*s", w, s);
+}
+
+// Writes the line: cut or padded to width (width <= 0: as it is, without trailing spaces), with colour codes when
+// color is set. out is always terminated.
+static size_t sl_emit(const sline_t *l, int width, int color, char *out, size_t cap)
+{
+    size_t o = 0;
+    int n = l->n;
+    if (width <= 0)
+        while (n > 0 && l->c[n - 1] == ' ') n--;
+    else if (n > width)
+        n = width;
+    int cur = S_NONE;
+    for (int i = 0; i < n && o + 20 < cap; i++) {
+        int st = l->st[i];
+        if (color && st != cur) {
+            if (cur != S_NONE) o += (size_t)snprintf(out + o, cap - o, "\x1b[0m");
+            if (st != S_NONE) o += (size_t)snprintf(out + o, cap - o, "\x1b[%sm", SGR[st]);
+            cur = st;
+        }
+        out[o++] = l->c[i];
+    }
+    if (color && cur != S_NONE && o + 5 < cap) o += (size_t)snprintf(out + o, cap - o, "\x1b[0m");
+    for (int i = n; width > 0 && i < width && o + 1 < cap; i++) out[o++] = ' ';
+    out[o] = 0;
+    return o;
+}
+
+typedef struct {
+    sline_t *v;
+    int n, cap;
+} lines_t;
+
+static sline_t *ln_new(lines_t *L)
+{
+    if (L->n >= L->cap) {
+        int nc = L->cap ? L->cap * 2 : 64;
+        sline_t *nv = (sline_t *)realloc(L->v, sizeof(sline_t) * (size_t)nc);
+        if (!nv) { static sline_t junk; junk.n = 0; return &junk; }
+        L->v = nv;
+        L->cap = nc;
+    }
+    sline_t *l = &L->v[L->n++];
+    l->n = 0;
+    return l;
+}
+
+static void ln_free(lines_t *L)
+{
+    free(L->v);
+    L->v = NULL;
+    L->n = L->cap = 0;
+}
+
+// ---------------------------------------------------------------- the rig table and the summary
+
+enum { C_RIG, C_MINER, C_DIFF, C_R10, C_R1, C_R24, C_ACC, C_STALE, C_STALEP, C_INV, C_BLK, C_LAST, C_ONLINE, C_N };
+typedef struct {
+    const char *title;
+    int width;
+    int right;
+    int keep; // on a narrow screen the columns with the lowest value are left out first
+} col_t;
+static const col_t COLS[C_N] = {
+    {"Rig", 16, 0, 100},      {"Miner", 16, 0, 10},    {"Diff", 9, 1, 35},
+    {"10m", 9, 1, 90},        {"1h", 8, 1, 85},        {"24h", 8, 1, 40},
+    {"Accepted", 9, 1, 70},   {"Stale", 6, 1, 55},     {"Stale%", 6, 1, 20},
+    {"Invalid", 7, 1, 65},    {"Blocks", 6, 1, 75},    {"Last share", 10, 1, 50},
+    {"Online", 9, 1, 30},
+};
+
+// The columns that fit in width (width <= 0: all of them). Returns how many, in on[].
+static int table_cols(int width, int *on)
+{
+    int keep[C_N], n = C_N;
+    for (int i = 0; i < C_N; i++) keep[i] = 1;
+    for (;;) {
+        int total = 1 + 18 - 1; // margin, room for the longest note ("  ! invalid shares"), no space before column 1
+        for (int i = 0; i < C_N; i++)
+            if (keep[i]) total += COLS[i].width + 1;
+        if (width <= 0 || total <= width || n <= 3) break;
+        int drop = -1;
+        for (int i = 0; i < C_N; i++)
+            if (keep[i] && (drop < 0 || COLS[i].keep < COLS[drop].keep)) drop = i;
+        keep[drop] = 0;
+        n--;
+    }
+    int k = 0;
+    for (int i = 0; i < C_N; i++)
+        if (keep[i]) on[k++] = i;
+    return k;
+}
+
+static void table_header(sline_t *l, const int *on, int ncol, const char *unit)
+{
+    for (int k = 0; k < ncol; k++) {
+        int c = on[k];
+        char t[32];
+        if (c == C_R10) snprintf(t, sizeof t, "%s 10m", unit);
+        else snprintf(t, sizeof t, "%s", COLS[c].title);
+        sl_add(l, S_BCYAN, k ? " " : "");
+        sl_cell(l, S_BCYAN, t, COLS[c].width, COLS[c].right);
+    }
+}
+
+static void table_row(sline_t *l, const int *on, int ncol, const srow_t *r, double div, int st)
+{
+    for (int k = 0; k < ncol; k++) {
+        int c = on[k];
+        char v[64] = "";
+        switch (c) {
+        case C_RIG: snprintf(v, sizeof v, "%s", r->name); break;
+        case C_MINER: snprintf(v, sizeof v, "%s", r->miner); break;
+        case C_DIFF: if (r->diff > 0) snprintf(v, sizeof v, "%.4g", r->diff); break;
+        // On solo difficulty there are no shares to measure with: "-" is honest, "0.00" would look like a stopped rig.
+        case C_R10: if (cfg.solo_mining && r->r10 <= 0) snprintf(v, sizeof v, "-"); else snprintf(v, sizeof v, "%.2f", r->r10 / div); break;
+        case C_R1: if (cfg.solo_mining && r->r1 <= 0) snprintf(v, sizeof v, "-"); else snprintf(v, sizeof v, "%.2f", r->r1 / div); break;
+        case C_R24: if (cfg.solo_mining && r->r24 <= 0) snprintf(v, sizeof v, "-"); else snprintf(v, sizeof v, "%.2f", r->r24 / div); break;
+        case C_ACC: snprintf(v, sizeof v, "%llu", (unsigned long long)r->acc); break;
+        case C_STALE: snprintf(v, sizeof v, "%llu", (unsigned long long)r->stale); break;
+        case C_STALEP: {
+            uint64_t t = r->acc + r->stale + r->inv;
+            snprintf(v, sizeof v, "%.1f%%", t ? 100.0 * (double)r->stale / (double)t : 0.0);
+            break;
+        }
+        case C_INV: snprintf(v, sizeof v, "%llu", (unsigned long long)r->inv); break;
+        case C_BLK: snprintf(v, sizeof v, "%llu", (unsigned long long)r->blocks); break;
+        case C_LAST: if (r->since_share >= 0) short_dur(r->since_share, v, sizeof v); break;
+        case C_ONLINE: if (r->online >= 0) short_dur(r->online, v, sizeof v); break;
+        }
+        sl_add(l, st, k ? " " : "");
+        sl_cell(l, st, v, COLS[c].width, COLS[c].right);
+    }
+    if (r->offline && !r->fee) sl_add(l, st, "  offline");
+    else if (r->bad) sl_add(l, st, "  ! invalid shares");
+    else if (r->quiet && !r->fee) sl_add(l, st, "  ! no shares");
+}
+
+static int row_style(const srow_t *r)
+{
+    if (r->offline && !r->fee) return S_DIM;
+    if (r->bad) return S_RED;
+    if (r->quiet && !r->fee) return S_YELLOW;
+    return S_NONE;
+}
+
+// The node line: which node is in use and how it is doing; how many other nodes are ready.
+static void node_line(sline_t *l, const snap_t *s)
+{
+    sl_add(l, S_BOLD, "Node      ");
+    if (s->active < 0) {
+        sl_add(l, S_BRED, "no node is answering - mining is paused");
     } else {
-        APPEND("Expected  no estimate yet (no shares in the last hour)\n");
+        const node_t *n = &s->nodes[s->active];
+        char role[16];
+        node_role(s->active, role, sizeof role);
+        int st = S_GREEN;
+        const char *state = "synced";
+        if (!n->connected) { st = S_BRED; state = "not answering"; }
+        else if (!n->synced) { st = S_YELLOW; state = "not synced"; }
+        else if (s->active > 0) st = S_YELLOW; // on a backup: fine, but the main node needs a look
+        sl_add(l, st, "%s %s, %s", n->a.show, role, state);
+        if (n->connected && !n->synced && n->err[0]) sl_add(l, st, " (%s)", n->err);
+        if (!n->connected && n->err[0]) sl_add(l, st, " (%s)", n->err);
+        if (n->connected) {
+            if (n->peers >= 0) sl_add(l, S_DIM, ", %d peer%s", n->peers, n->peers == 1 ? "" : "s");
+            sl_add(l, S_DIM, ", %.0f ms", n->latency_ms);
+        }
     }
-    {
-        uint64_t rd = 0, ri = 0, ro = 0;
-        char oth[512] = "";
-        pthread_mutex_lock(&g_rejl);
-        rd = g_rej_dup; ri = g_rej_inconcl;
-        for (int i = 0; i < 16; i++) {
-            if (!g_rej_other[i].n) continue;
-            ro += g_rej_other[i].n;
-            size_t ol = strlen(oth);
-            snprintf(oth + ol, sizeof oth - ol, ", %.47s %llu", g_rej_other[i].reason, (unsigned long long)g_rej_other[i].n);
+    if (s->nnodes > 1) {
+        int ready = 0, down = 0;
+        for (int i = 0; i < s->nnodes; i++) {
+            if (i == s->active) continue;
+            if (s->nodes[i].connected && s->nodes[i].synced) ready++;
+            else down++;
         }
-        pthread_mutex_unlock(&g_rejl);
-        APPEND("Blocks    found %llu | refused by the node %llu", (unsigned long long)(tb + fb), (unsigned long long)(rd + ri + ro));
-        if (rd + ri + ro) APPEND(" (duplicate %llu, inconclusive %llu%s)  !", (unsigned long long)rd, (unsigned long long)ri, oth);
-        if (last_blk) {
-            uptime_str(now - last_blk, s2, sizeof s2);
-            APPEND(" | last one %s ago by %s", s2, last_who);
-        }
-        APPEND("\n");
-        if (cfg.show_address) APPEND("Payout    %s\n", cfg.payout_address);
+        sl_add(l, down ? S_YELLOW : S_DIM, " | other nodes: %d ready", ready);
+        if (down) sl_add(l, S_YELLOW, ", %d down or not synced", down);
+    }
+}
+
+// The summary above the table. tui: the first line carries the time on the right, and fits width.
+static void summary_lines(lines_t *L, const snap_t *s, int tui, int width)
+{
+    char s1[64], s2[64];
+    sline_t *l = ln_new(L);
+    uptime_str(g_start ? s->now - g_start : 0, s1, sizeof s1);
+    hash_str(s->ours, s2, sizeof s2);
+    sl_add(l, S_BYELLOW, "%smercabridge %s", tui ? " " : "", MB_VER);
+    sl_add(l, S_NONE, " | up %s | height %llu | %d rig%s online", s1, s->height, s->nrig, s->nrig == 1 ? "" : "s");
+    int unmeasured = cfg.solo_mining && s->ours <= 0; // solo difficulty: no shares, so no hashrate to show
+    if (!unmeasured) {
+        sl_add(l, S_NONE, " | %s over 1 h", s2);
+        if (s->net_rate > 0) sl_add(l, S_NONE, " | %.1f%% of the network", 100.0 * s->ours / s->net_rate);
+    }
+    if (tui) {
+        struct tm tm;
+        localtime_r(&s->now, &tm);
+        char right[200];
+        snprintf(right, sizeof right, "stratum %s  %02d:%02d:%02d ", cfg.listen, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        int gap = width - l->n - (int)strlen(right);
+        if (gap >= 2) sl_add(l, S_DIM, "%*s%s", gap, "", right);
+    } else {
+        ln_new(L); // blank line
+    }
+    const char *pad = tui ? " " : "";
+
+    l = ln_new(L);
+    sl_add(l, S_NONE, "%s", pad);
+    node_line(l, s);
+
+    l = ln_new(L);
+    hash_str(s->net_rate, s1, sizeof s1);
+    sl_add(l, S_BOLD, "%sNetwork   ", pad);
+    sl_add(l, S_NONE, "%s | difficulty %.6g", s1, s->net_diff);
+    if (s->net_rate > 0 && s->net_diff > 0) {
+        uptime_str((time_t)(s->net_diff * 4294967296.0 / s->net_rate), s2, sizeof s2);
+        sl_add(l, S_NONE, " | a block about every %s", s2);
     }
 
-    // rigs
-    snprintf(s1, sizeof s1, "%s 10m", unit);
-    APPEND("\n%-16s%10s%9s%9s%11s%7s%9s%8s%12s%9s\n", "Rig", s1, "1h", "24h", "Accepted", "Stale", "Invalid", "Blocks",
-           "Last share", "Online");
-    for (int i = 0; i < nw; i++) {
-        worker_t *w = wks[i];
-        char nm[32];
-        worker_show(w->label, nm, sizeof nm);
-        if (now - w->last_active > 86400 || !strncmp(nm, "devfee-", 7)) continue;
-        uptime_str(now - w->last_active, s2, sizeof s2);
-        uptime_str(now - w->t_start, s3, sizeof s3);
-        int quiet = now - w->last_active > 120, bad = w->invalid * 100 > w->acc + w->invalid;
-        APPEND("%-16.16s%10.2f%9.2f%9.2f%11llu%7llu%9llu%8llu%12s%9s%s\n", nm, r10[i] / div, r1[i] / div, r24[i] / div,
-               (unsigned long long)w->acc, (unsigned long long)(w->stale + w->dup), (unsigned long long)w->invalid,
-               (unsigned long long)w->blocks, s2, s3, quiet ? "  ! no shares" : bad ? "  ! invalid shares" : "");
+    l = ln_new(L);
+    sl_add(l, S_BOLD, "%sExpected  ", pad);
+    if (s->ours > 0 && s->net_diff > 0) {
+        double secs = s->net_diff * 4294967296.0 / s->ours;
+        uptime_str((time_t)secs, s2, sizeof s2);
+        sl_add(l, S_CYAN, "a block about every %s at the 1 h rate, about %.1f a day", s2, 86400.0 / secs);
+        sl_add(l, S_NONE, " | %.1f expected since the start, %llu found", s->exp_blk, (unsigned long long)s->found);
+    } else if (cfg.solo_mining) {
+        sl_add(l, S_NONE, "no estimate on solo difficulty (the bridge cannot measure the rigs' hashrate)");
+    } else {
+        sl_add(l, S_NONE, "no estimate yet (no shares in the last hour)");
     }
-    if (nfee) {
-        uptime_str(now - fee_last, s2, sizeof s2);
-        APPEND("%-16.16s%10.2f%9.2f%9.2f%11llu%7llu%9llu%8llu%12s%9s%s\n", "Miner dev fee", f10 / div, f1 / div, f24 / div,
-               (unsigned long long)fa, (unsigned long long)fst, (unsigned long long)fin, (unsigned long long)fb, s2, "",
-               fin * 100 > fa + fin ? "  ! invalid shares" : "");
-    }
-    APPEND("%-16.16s%10.2f%9.2f%9.2f%11llu%7llu%9llu%8llu\n", "All", (t10 + f10) / div, (t1 + f1) / div, (t24 + f24) / div,
-           (unsigned long long)(ta + fa), (unsigned long long)(tst + fst), (unsigned long long)(tin + fin),
-           (unsigned long long)(tb + fb));
-    free(r10);
 
-    if (cfg.print_stats) {
-        fputs(out, stdout);
-        fflush(stdout);
+    l = ln_new(L);
+    sl_add(l, S_BOLD, "%sBlocks    ", pad);
+    sl_add(l, s->found ? S_BGREEN : S_NONE, "found %llu", (unsigned long long)s->found);
+    uint64_t refused = s->rd + s->ri + s->ro;
+    sl_add(l, refused ? S_BRED : S_NONE, " | refused by the node %llu", (unsigned long long)refused);
+    if (refused)
+        sl_add(l, S_BRED, " (duplicate %llu, inconclusive %llu%s)  !", (unsigned long long)s->rd,
+               (unsigned long long)s->ri, s->oth);
+    if (s->last_blk) {
+        uptime_str(s->now - s->last_blk, s2, sizeof s2);
+        sl_add(l, S_BGREEN, " | last one %s ago by %s", s2, s->last_who);
     }
-    if (cfg.log_stats && g_logf) {
-        fputs(out, g_logf);
-        fflush(g_logf);
+    if (cfg.show_address) {
+        l = ln_new(L);
+        sl_add(l, S_BOLD, "%sPayout    ", pad);
+        sl_add(l, S_NONE, "%s", cfg.payout_address);
     }
-    free(out);
-    #undef APPEND
+
+    l = ln_new(L);
+    sl_add(l, S_BOLD, "%sMode      ", pad);
+    if (cfg.solo_mining)
+        sl_add(l, S_NONE, "solo difficulty: rigs report blocks only, so the bridge cannot measure their hashrate");
+    else if (cfg.var_diff)
+        sl_add(l, S_NONE, "auto-tune, about %g shares a minute per rig", cfg.shares_per_min);
+    else
+        sl_add(l, S_NONE, "fixed share difficulty %.4g", g_init_diff);
+    if (cfg.dev_fee > 0) sl_add(l, S_DIM, " | dev fee %.2f%%", cfg.dev_fee);
+}
+
+// The rig table: header, rows (from row first, at most maxrows, 0 = all), total; with_rules puts a rule under the
+// header and above the total. Returns how many rows were left out below.
+static int table_lines(lines_t *L, const snap_t *s, int width, int first, int maxrows, int with_rules, int tui)
+{
+    int on[C_N];
+    int ncol = table_cols(width, on);
+    const char *pad = tui ? " " : "";
+    sline_t *l = ln_new(L);
+    sl_add(l, S_NONE, "%s", pad);
+    table_header(l, on, ncol, s->unit);
+    if (with_rules) { l = ln_new(L); sl_rule(l, width); }
+    int shown = 0, more = 0;
+    if (first > s->nrows) first = s->nrows;
+    for (int i = first; i < s->nrows; i++) {
+        if (maxrows > 0 && shown >= maxrows) { more = s->nrows - i; break; }
+        l = ln_new(L);
+        sl_add(l, S_NONE, "%s", pad);
+        table_row(l, on, ncol, &s->rows[i], s->div, row_style(&s->rows[i]));
+        shown++;
+    }
+    if (tui) {
+        if (s->nrows == 0) {
+            l = ln_new(L);
+            sl_add(l, S_YELLOW, " no rigs connected yet - point them at this machine, %s", cfg.listen);
+            shown++;
+        }
+        for (; maxrows > 0 && shown < maxrows; shown++) ln_new(L);
+        if (more) {
+            l = &L->v[L->n - 1];
+            l->n = 0;
+            sl_add(l, S_DIM, " ... %d more below (Down to scroll)", more);
+        }
+    }
+    if (with_rules) { l = ln_new(L); sl_rule(l, width); }
+    l = ln_new(L);
+    sl_add(l, S_NONE, "%s", pad);
+    table_row(l, on, ncol, &s->all, s->div, S_BOLD);
+    return more;
+}
+
+// Colour on stdout: color 1 = always, 2 (auto) = in a terminal unless NO_COLOR is set.
+static int color_stdout(void)
+{
+    if (cfg.color == 1) return 1;
+    if (cfg.color == 0) return 0;
+    const char *nc = getenv("NO_COLOR");
+    return isatty(1) && !(nc && nc[0]);
+}
+
+// The stats table every 10 s: stdout when print_stats (and the text interface is off), log file when log_stats.
+static void print_stats(void)
+{
+    int to_out = cfg.print_stats && !atomic_load_explicit(&g_tui_on, memory_order_relaxed);
+    int to_log = cfg.log_stats && g_logf;
+    if (!to_out && !to_log) return;
+    snap_t s;
+    snap_collect(&s);
+    lines_t L = {0};
+    summary_lines(&L, &s, 0, 0);
+    ln_new(&L);
+    table_lines(&L, &s, 0, 0, 0, 0, 0);
+    int col = to_out && color_stdout();
+    size_t cap = (size_t)L.n * (SL_MAX * 12 + 2) + 4;
+    char *plain = (char *)malloc(cap), *colored = col ? (char *)malloc(cap) : NULL;
+    if (plain) {
+        size_t np = 0, nc = 0;
+        plain[np++] = '\n';
+        if (colored) colored[nc++] = '\n';
+        for (int i = 0; i < L.n; i++) {
+            np += sl_emit(&L.v[i], 0, 0, plain + np, cap - np);
+            plain[np++] = '\n';
+            if (colored) {
+                nc += sl_emit(&L.v[i], 0, 1, colored + nc, cap - nc);
+                colored[nc++] = '\n';
+            }
+        }
+        plain[np] = 0;
+        if (colored) colored[nc] = 0;
+        if (to_out) {
+            fputs(colored ? colored : plain, stdout);
+            fflush(stdout);
+        }
+        if (to_log) {
+            fputs(plain, g_logf);
+            fflush(g_logf);
+        }
+    }
+    free(plain);
+    free(colored);
+    ln_free(&L);
+    snap_free(&s);
 }
 
 // Per-connection vardiff state (log file only).
@@ -2385,10 +3392,12 @@ static void status_line(void)
     pthread_mutex_unlock(&g_joblock);
     uint64_t chk = atomic_load_explicit(&g_checks, memory_order_relaxed);
     unsigned long long ns = atomic_load_explicit(&g_check_ns, memory_order_relaxed);
-    logf_("status: conns=%d workers=%d acc=%llu blocks=%llu checks=%llu (%.1f H/s) height=%llu job=%s",
+    nodeaddr_t na;
+    int ai = node_active(&na, NULL);
+    logf_("status: conns=%d workers=%d acc=%llu blocks=%llu checks=%llu (%.1f H/s) height=%llu job=%s node=%s",
           g_conncount, nw, (unsigned long long)acc, (unsigned long long)blk,
           (unsigned long long)chk, chk ? 1e9 / ((double)ns / (double)chk) : 0.0,
-          (unsigned long long)height, jid);
+          (unsigned long long)height, jid, ai >= 0 ? na.show : "none");
 }
 
 // ---------------------------------------------------------------- prometheus
@@ -2505,6 +3514,39 @@ static void prom_render(char *buf, size_t cap, size_t *outn)
     PROM("# HELP mca_dev_fee_percent Developer fee, percent of each block reward (0 = off).\n");
     PROM("# TYPE mca_dev_fee_percent gauge\n");
     PROM("mca_dev_fee_percent %.2f\n", cfg.dev_fee);
+    {
+        node_t nl[MAX_NODES];
+        int act = -1;
+        int nn = nodes_copy(nl, &act);
+        PROM("# HELP mca_node_up The node answers RPC calls.\n");
+        PROM("# TYPE mca_node_up gauge\n");
+        PROM("# HELP mca_node_synced The node can hand out work (synced, has peers).\n");
+        PROM("# TYPE mca_node_synced gauge\n");
+        PROM("# HELP mca_node_active The bridge mines on this node.\n");
+        PROM("# TYPE mca_node_active gauge\n");
+        PROM("# HELP mca_node_latency_seconds Time of the last health check call.\n");
+        PROM("# TYPE mca_node_latency_seconds gauge\n");
+        for (int i = 0; i < nn; i++) {
+            char role[16];
+            node_role(i, role, sizeof role);
+            for (char *q = role; *q; q++)
+                if (*q == ' ') *q = '_';
+            PROM("mca_node_up{node=\"%s\",role=\"%s\"} %d\n", nl[i].a.show, role, nl[i].connected);
+            PROM("mca_node_synced{node=\"%s\",role=\"%s\"} %d\n", nl[i].a.show, role, nl[i].synced);
+            PROM("mca_node_active{node=\"%s\",role=\"%s\"} %d\n", nl[i].a.show, role, i == act);
+            PROM("mca_node_latency_seconds{node=\"%s\",role=\"%s\"} %.4f\n", nl[i].a.show, role,
+                 nl[i].latency_ms / 1000.0);
+        }
+        pthread_mutex_lock(&g_nodel);
+        unsigned long long sw = g_node_switches;
+        pthread_mutex_unlock(&g_nodel);
+        PROM("# HELP mca_node_switches_total Times the bridge changed the node it mines on.\n");
+        PROM("# TYPE mca_node_switches_total counter\n");
+        PROM("mca_node_switches_total %llu\n", sw);
+        PROM("# HELP mca_solo_mining Miners get the network difficulty (1) or a share difficulty (0).\n");
+        PROM("# TYPE mca_solo_mining gauge\n");
+        PROM("mca_solo_mining %d\n", cfg.solo_mining ? 1 : 0);
+    }
     PROM("\n");
     #undef PROM
 }
@@ -2528,7 +3570,29 @@ static void prom_serve(int cfd)
     }
     if (rl == 0) { close(cfd); return; }
 
-    size_t cap = 8192 + (size_t)1200 * (size_t)cfg.max_workers;
+    // /readyz (or /healthz): 200 while the bridge has a synced node and work to hand out, 503 otherwise.
+    if (!strncmp(rq, "GET /readyz", 11) || !strncmp(rq, "GET /healthz", 12)) {
+        char why[160] = "ready";
+        int ok = 1;
+        node_t nl[MAX_NODES];
+        int act = -1;
+        nodes_copy(nl, &act);
+        if (act < 0) { ok = 0; snprintf(why, sizeof why, "not ready: no node is answering"); }
+        else if (!nl[act].synced) { ok = 0; snprintf(why, sizeof why, "not ready: node %s: %s", nl[act].a.show, nl[act].err); }
+        pthread_mutex_lock(&g_joblock);
+        int havejob = g_cur != NULL;
+        pthread_mutex_unlock(&g_joblock);
+        if (ok && !havejob) { ok = 0; snprintf(why, sizeof why, "not ready: no work from the node yet"); }
+        char resp[512];
+        int n = snprintf(resp, sizeof resp,
+                         "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s\n",
+                         ok ? "200 OK" : "503 Service Unavailable", strlen(why) + 1, why);
+        (void)send(cfd, resp, (size_t)n, MSG_NOSIGNAL);
+        close(cfd);
+        return;
+    }
+
+    size_t cap = 16384 + (size_t)1200 * (size_t)cfg.max_workers;
     char *body = (char *)malloc(cap);
     if (!body) { close(cfd); return; }
     size_t blen;
@@ -2572,7 +3636,7 @@ static void tick(void)
     while (c) {
         conn_t *nx = c->next;
         if (c->dead) {
-            if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+            conn_close_fd(c);
             if (c->wk) {
                 pthread_mutex_lock(&g_wkl);
                 c->wk->disconnects++;
@@ -2582,17 +3646,20 @@ static void tick(void)
             c = nx;
             continue;
         }
-        if (c->subscribed && c->authorized &&
+        // A rig on solo difficulty only speaks when it finds a block, which can be hours apart: silence means
+        // nothing there, and a dead connection is found by the TCP keepalive instead (set in conn_accept).
+        int quiet_ok = atomic_load_explicit(&g_solo, memory_order_relaxed) && !c->fixed;
+        if (c->subscribed && c->authorized && !quiet_ok &&
             now - c->last_rx > (time_t)cfg.idle_timeout_s) {
             logf_("worker %s: idle timeout (%d s), closing",
                   c->worker[0] ? c->worker : "-", cfg.idle_timeout_s);
             c->dead = 1;
-            if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+            conn_close_fd(c);
         } else if (c->partial_since && now - c->partial_since > (time_t)cfg.stall_timeout_s) {
             logf_("worker %s: stalled (no complete input for %d s), closing",
                   c->worker[0] ? c->worker : "-", cfg.stall_timeout_s);
             c->dead = 1;
-            if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+            conn_close_fd(c);
         }
         c = nx;
     }
@@ -2608,7 +3675,7 @@ static void tick(void)
     if (now - g_last_stats >= 10) {
         g_last_stats = now;
         print_stats();
-        if (cfg.log_stats) vardiff_stats();
+        if (cfg.log_stats && cfg.var_diff_stats) vardiff_stats();
     }
     if (now - g_last_status >= 60) {
         g_last_status = now;
@@ -2670,9 +3737,10 @@ static int fetch_network_rate(double *rate)
 
 // ---------------------------------------------------------------- poller thread
 
-// Long-polls getblocktemplate; publishes a new job on tip change (clean push
+// Long-polls getblocktemplate on the node in use; publishes a new job on tip change (clean push
 // with set_difficulty) or on a same-tip template refresh (at most once per
-// 15 s). Errors back off 5/10/15 -> 30 s and drop the longpollid.
+// 15 s). Errors back off 5/10/15 -> 30 s and drop the longpollid. When the node in use changes, the long poll on
+// the old node is dropped and the next call goes to the new one at once.
 static void *poller_thread(void *arg)
 {
     (void)arg;
@@ -2681,8 +3749,26 @@ static void *poller_thread(void *arg)
     int have_last = 0;
     time_t last_rate = 0;
     int backoff = 0;
+    unsigned last_gen = 0;
+    int waited = 0;
 
     while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
+        nodeaddr_t na;
+        unsigned gen = 0;
+        if (node_active(&na, &gen) < 0) {
+            if (waited++ % 30 == 0) logf_("no node is answering: mining is paused until one is back");
+            sleep(1);
+            continue;
+        }
+        waited = 0;
+        if (gen != last_gen) {
+            if (last_gen) logf_("getting work from node %s", na.show);
+            last_gen = gen;
+            free(lp);
+            lp = NULL; // a long poll id belongs to one node
+            backoff = 0;
+            last_rate = 0;
+        }
         char params[256];
         if (lp)
             snprintf(params, sizeof params, "[{\"rules\":[\"segwit\"],\"longpollid\":\"%s\"}]", lp);
@@ -2691,18 +3777,23 @@ static void *poller_thread(void *arg)
 
         jnode *root = NULL;
         char *err = NULL;
-        if (rpc_call("getblocktemplate", params, &root, &err) < 0) {
+        if (rpc_call_to(&na, gen, 0, "getblocktemplate", params, &root, &err) < 0) {
             if (lp && err && strstr(err, "timeout")) { // a long poll that ran out with no new block: ask again at once
                 free(err);
                 continue;
             }
-            logf_("getblocktemplate failed: %s", err);
+            if (atomic_load_explicit(&g_node_gen, memory_order_relaxed) != gen) { // left this node: go on with the new one
+                free(err);
+                continue;
+            }
+            logf_("getblocktemplate failed on %s: %s", na.show, err ? err : "?");
             free(err);
             free(lp); lp = NULL; // stale longpollid: ask for a fresh one
             int d = backoff < 3 ? (backoff + 1) * 5 : 30;
             if (backoff < 3) backoff++;
-            for (int i = 0; i < d && !atomic_load_explicit(&g_stop, memory_order_relaxed); i++)
-                sleep(1);
+            for (int i = 0; i < d * 10 && !atomic_load_explicit(&g_stop, memory_order_relaxed) &&
+                            atomic_load_explicit(&g_node_gen, memory_order_relaxed) == gen; i++)
+                usleep(100000);
             continue;
         }
         backoff = 0;
@@ -2826,6 +3917,104 @@ static void *poller_thread(void *arg)
     return NULL;
 }
 
+// ---------------------------------------------------------------- live settings (from the text interface)
+
+// The text interface never writes cfg itself: it hands a full copy over here, and the event loop (which owns cfg)
+// takes the values that work without a restart.
+static pthread_mutex_t g_cfgreq_l = PTHREAD_MUTEX_INITIALIZER;
+static cfg_t g_cfgreq;
+static atomic_int g_cfgreq_pending = 0;
+
+static void cfg_request(const cfg_t *n)
+{
+    pthread_mutex_lock(&g_cfgreq_l);
+    g_cfgreq = *n;
+    atomic_store_explicit(&g_cfgreq_pending, 1, memory_order_release);
+    pthread_mutex_unlock(&g_cfgreq_l);
+}
+
+// The share difficulty a new connection starts with: init_share_diff, or (0 = auto) the old rule of
+// 60 * network rate / (2^32 * shares_per_min); never below min_share_diff.
+static double init_diff_effective(void)
+{
+    double d = cfg.init_share_diff;
+    if (d <= 0) {
+        pthread_mutex_lock(&g_statl);
+        double rate = g_net_rate;
+        pthread_mutex_unlock(&g_statl);
+        d = rate > 0 && cfg.shares_per_min > 0 ? 60.0 * rate / (4294967296.0 * cfg.shares_per_min) : cfg.min_share_diff;
+    }
+    return d < cfg.min_share_diff ? cfg.min_share_diff : d;
+}
+
+static void cfg_apply_pending(void)
+{
+    if (!atomic_load_explicit(&g_cfgreq_pending, memory_order_acquire)) return;
+    cfg_t n;
+    pthread_mutex_lock(&g_cfgreq_l);
+    n = g_cfgreq;
+    atomic_store_explicit(&g_cfgreq_pending, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&g_cfgreq_l);
+
+    cfg_t old = cfg;
+    cfg.var_diff = n.var_diff;
+    cfg.shares_per_min = n.shares_per_min;
+    cfg.init_share_diff = n.init_share_diff;
+    cfg.min_share_diff = n.min_share_diff;
+    cfg.solo_mining = n.solo_mining;
+    cfg.rolling_stats = n.rolling_stats;
+    cfg.remove_disconnected = n.remove_disconnected;
+    cfg.var_diff_stats = n.var_diff_stats;
+    cfg.log_stats = n.log_stats;
+    cfg.print_stats = n.print_stats;
+    cfg.color = n.color;
+
+    if (strcmp(old.rpc_url, n.rpc_url) || old.nbackup != n.nbackup ||
+        memcmp(old.backup_nodes, n.backup_nodes, sizeof n.backup_nodes) != 0) {
+        memcpy(cfg.rpc_url, n.rpc_url, sizeof cfg.rpc_url);
+        memcpy(cfg.backup_nodes, n.backup_nodes, sizeof cfg.backup_nodes);
+        cfg.nbackup = n.nbackup;
+        nodes_set(cfg.rpc_url, cfg.backup_nodes, cfg.nbackup);
+        logf_("settings: node list changed (main + %d backup%s)", cfg.nbackup, cfg.nbackup == 1 ? "" : "s");
+    }
+
+    if (old.var_diff != cfg.var_diff || old.solo_mining != cfg.solo_mining || old.init_share_diff != cfg.init_share_diff ||
+        old.min_share_diff != cfg.min_share_diff || old.shares_per_min != cfg.shares_per_min) {
+        g_init_diff = init_diff_effective();
+        atomic_store_explicit(&g_solo, cfg.solo_mining ? 1 : 0, memory_order_relaxed);
+        // Back to the starting difficulty when solo ends, or when auto-tune is off and the starting value changed.
+        int reset = (old.solo_mining && !cfg.solo_mining) ||
+                    (!cfg.var_diff && !cfg.solo_mining && (old.var_diff || old.init_share_diff != cfg.init_share_diff));
+        int push = reset || old.solo_mining != cfg.solo_mining;
+        pthread_mutex_lock(&g_conl_lock);
+        for (conn_t *c = g_conl; c; c = c->next) {
+            if (c->dead || !c->authorized || c->fixed) continue;
+            if (reset) {
+                c->prev_diff = c->diff;
+                c->diff = g_init_diff;
+                if (cfg.var_diff && c->wk) { // back to what auto-tune had found for this rig
+                    pthread_mutex_lock(&g_wkl);
+                    if (c->wk->tuned_diff >= cfg.min_share_diff) c->diff = c->wk->tuned_diff;
+                    pthread_mutex_unlock(&g_wkl);
+                }
+            } else if (!cfg.solo_mining && c->diff < cfg.min_share_diff) {
+                c->prev_diff = c->diff;
+                c->diff = cfg.min_share_diff;
+                push = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_conl_lock);
+        if (push) {
+            pthread_mutex_lock(&g_joblock);
+            if (g_cur) push_job(g_cur, 0, 1, NULL); // new difficulty to every rig (solo: the network's)
+            pthread_mutex_unlock(&g_joblock);
+        }
+        if (cfg.solo_mining) logf_("settings: solo difficulty (rigs report blocks only)");
+        else if (cfg.var_diff) logf_("settings: auto-tune, %g shares a minute per rig", cfg.shares_per_min);
+        else logf_("settings: fixed share difficulty %.4g", g_init_diff);
+    }
+}
+
 // ---------------------------------------------------------------- event loop
 
 static void event_loop(int lfd, int pfd)
@@ -2843,6 +4032,7 @@ static void event_loop(int lfd, int pfd)
 
     for (;;) {
         if (atomic_load_explicit(&g_stop, memory_order_relaxed)) break;
+        cfg_apply_pending();
         int npf = 0;
         pf[npf].fd = lfd; pf[npf].events = POLLIN; pfc[npf] = NULL; npf++;
         if (pfd >= 0) {
@@ -2912,10 +4102,85 @@ static void event_loop(int lfd, int pfd)
 
 // ---------------------------------------------------------------- config file
 
-// key = value lines; '#' starts a comment. Unknown keys are logged and ignored.
-// Apply one key/value pair (config file or environment).
+static char g_cfgpath[512];          // the config file the bridge read, and writes when W is pressed in the settings
+static char g_override[64][40];      // keys set by the environment or command line (they win over the file)
+static int g_noverride = 0;
+// Logins and the payout address are written back to the config file only if they were read from it (so a
+// password kept in the environment never ends up in a file because someone pressed W).
+enum { SEC_USER, SEC_PASS, SEC_COOKIE, SEC_PAYOUT, SEC_URL, SEC_N };
+static int g_secret_in_file[SEC_N];
+
+static int parse_bool(const char *v)
+{
+    if (!strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcasecmp(v, "on")) return 1;
+    if (!strcasecmp(v, "false") || !strcasecmp(v, "no") || !strcasecmp(v, "off") || !v[0]) return 0;
+    return atoi(v) != 0;
+}
+
+static void note_override(const char *key)
+{
+    for (int i = 0; i < g_noverride; i++)
+        if (!strcmp(g_override[i], key)) return;
+    if (g_noverride < 64) snprintf(g_override[g_noverride++], sizeof g_override[0], "%s", key);
+}
+
+// Removes quotes ("..." with \" and \\, or '...') or a trailing # comment and spaces. In place.
+static void cfg_value(char *v)
+{
+    while (*v == ' ' || *v == '\t') memmove(v, v + 1, strlen(v));
+    if (v[0] == '"' || v[0] == '\'') {
+        char q = v[0];
+        size_t o = 0;
+        for (size_t i = 1; v[i]; i++) {
+            if (q == '"' && v[i] == '\\' && v[i + 1]) { v[o++] = v[++i]; continue; }
+            if (v[i] == q) break;
+            v[o++] = v[i];
+        }
+        v[o] = 0;
+        return;
+    }
+    char *cm = strstr(v, " #");
+    if (v[0] == '#') cm = v;
+    if (!cm) cm = strstr(v, "\t#");
+    if (cm) *cm = 0;
+    size_t n = strlen(v);
+    while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\r' || v[n - 1] == '\n')) v[--n] = 0;
+}
+
+static void cfg_add_backup(const char *item)
+{
+    char v[256];
+    snprintf(v, sizeof v, "%s", item);
+    cfg_value(v);
+    if (!v[0]) return;
+    if (cfg.nbackup >= MAX_NODES - 1) {
+        logf_("backup_nodes: at most %d backup nodes, %s left out", MAX_NODES - 1, v);
+        return;
+    }
+    snprintf(cfg.backup_nodes[cfg.nbackup++], sizeof cfg.backup_nodes[0], "%s", v);
+}
+
+// backup_nodes as one value: "a, b" or "[a, b]" (replaces the list).
+static void cfg_set_backups(const char *val)
+{
+    cfg.nbackup = 0;
+    char buf[2048];
+    snprintf(buf, sizeof buf, "%s", val);
+    char *p = buf;
+    while (*p == ' ') p++;
+    if (*p == '[') {
+        p++;
+        char *e = strrchr(p, ']');
+        if (e) *e = 0;
+    }
+    char *save = NULL;
+    for (char *tok = strtok_r(p, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) cfg_add_backup(tok);
+}
+
+// Apply one key/value pair (config file, environment "<env>" or command line "<cli>").
 static void cfg_set_kv(const char *key, const char *val, const char *path, int lineno)
 {
+    int from_file = path && path[0] != '<';
     if (!strcmp(key, "listen"))                snprintf(cfg.listen, sizeof cfg.listen, "%s", val);
     else if (!strcmp(key, "stratum_port")) {
         char host[64] = "0.0.0.0";
@@ -2926,18 +4191,18 @@ static void cfg_set_kv(const char *key, const char *val, const char *path, int l
             memcpy(host, cfg.listen, hl);
             host[hl] = 0;
         }
-        snprintf(cfg.listen, sizeof cfg.listen, "%s:%d", host, atoi(val));
+        snprintf(cfg.listen, sizeof cfg.listen, "%s:%d", host, atoi(val[0] == ':' ? val + 1 : val));
     }
     else if (!strcmp(key, "prom_port"))        cfg.prom_port = atoi(val);
     else if (!strcmp(key, "prom_host"))        snprintf(cfg.prom_host, sizeof cfg.prom_host, "%s", val);
-    else if (!strcmp(key, "print_stats"))      cfg.print_stats = atoi(val);
-    else if (!strcmp(key, "log_stats"))        cfg.log_stats = atoi(val);
-    else if (!strcmp(key, "show_address"))     cfg.show_address = atoi(val);
+    else if (!strcmp(key, "print_stats"))      cfg.print_stats = parse_bool(val);
+    else if (!strcmp(key, "log_stats"))        cfg.log_stats = parse_bool(val);
+    else if (!strcmp(key, "show_address"))     cfg.show_address = parse_bool(val);
     else if (!strcmp(key, "min_share_diff"))   cfg.min_share_diff = strtod(val, NULL);
-    else if (!strcmp(key, "init_share_diff"))  cfg.init_share_diff = strtod(val, NULL);
+    else if (!strcmp(key, "init_share_diff"))  cfg.init_share_diff = !strcasecmp(val, "auto") ? 0 : strtod(val, NULL);
     else if (!strcmp(key, "dev_fee"))          cfg.dev_fee = strtod(val, NULL);
     else if (!strcmp(key, "shares_per_min"))   cfg.shares_per_min = strtod(val, NULL);
-    else if (!strcmp(key, "var_diff"))         cfg.var_diff = atoi(val);
+    else if (!strcmp(key, "var_diff") || !strcmp(key, "auto_tune")) cfg.var_diff = parse_bool(val);
     else if (!strcmp(key, "extranonce_size"))  cfg.en2sz = atoi(val);
     else if (!strcmp(key, "max_workers"))      cfg.max_workers = atoi(val);
     else if (!strcmp(key, "max_conns_per_ip")) cfg.max_conns_per_ip = atoi(val);
@@ -2946,20 +4211,46 @@ static void cfg_set_kv(const char *key, const char *val, const char *path, int l
     else if (!strcmp(key, "verifier_threads")) cfg.verifier_threads = atoi(val);
     else if (!strcmp(key, "share_queue"))      cfg.share_queue = atoi(val);
     else if (!strcmp(key, "poll_timeout"))     cfg.poll_timeout = atoi(val);
-    else if (!strcmp(key, "rpc_url"))          snprintf(cfg.rpc_url, sizeof cfg.rpc_url, "%s", val);
-    else if (!strcmp(key, "rpc_cookie_file"))  snprintf(cfg.rpc_cookie, sizeof cfg.rpc_cookie, "%s", val);
-    else if (!strcmp(key, "rpc_cookie"))       snprintf(cfg.rpc_cookie, sizeof cfg.rpc_cookie, "%s", val);
-    else if (!strcmp(key, "rpc_user"))         snprintf(cfg.rpc_user, sizeof cfg.rpc_user, "%s", val);
-    else if (!strcmp(key, "rpc_pass"))         snprintf(cfg.rpc_pass, sizeof cfg.rpc_pass, "%s", val);
-    else if (!strcmp(key, "payout_address"))   snprintf(cfg.payout_address, sizeof cfg.payout_address, "%s", val);
+    else if (!strcmp(key, "rpc_url")) {
+        snprintf(cfg.rpc_url, sizeof cfg.rpc_url, "%s", val);
+        if (from_file) g_secret_in_file[SEC_URL] = 1;
+    }
+    else if (!strcmp(key, "rpc_cookie_file") || !strcmp(key, "rpc_cookie")) {
+        snprintf(cfg.rpc_cookie, sizeof cfg.rpc_cookie, "%s", val);
+        if (from_file) g_secret_in_file[SEC_COOKIE] = 1;
+    }
+    else if (!strcmp(key, "rpc_user")) {
+        snprintf(cfg.rpc_user, sizeof cfg.rpc_user, "%s", val);
+        if (from_file) g_secret_in_file[SEC_USER] = 1;
+    }
+    else if (!strcmp(key, "rpc_pass")) {
+        snprintf(cfg.rpc_pass, sizeof cfg.rpc_pass, "%s", val);
+        if (from_file) g_secret_in_file[SEC_PASS] = 1;
+    }
+    else if (!strcmp(key, "payout_address")) {
+        snprintf(cfg.payout_address, sizeof cfg.payout_address, "%s", val);
+        if (from_file) g_secret_in_file[SEC_PAYOUT] = 1;
+    }
+    else if (!strcmp(key, "backup_nodes"))     cfg_set_backups(val);
+    else if (!strcmp(key, "solo_mining"))      cfg.solo_mining = parse_bool(val);
+    else if (!strcmp(key, "rolling_stats"))    cfg.rolling_stats = parse_bool(val);
+    else if (!strcmp(key, "var_diff_stats"))   cfg.var_diff_stats = parse_bool(val);
+    else if (!strcmp(key, "remove_disconnected_from_stats")) cfg.remove_disconnected = parse_bool(val);
+    else if (!strcmp(key, "tui"))              cfg.tui = parse_bool(val);
+    else if (!strcmp(key, "color") || !strcmp(key, "colour"))
+        cfg.color = !strcasecmp(val, "auto") ? 2 : parse_bool(val);
     else if (!strcmp(key, "log_to_file"))      snprintf(g_logfile, sizeof g_logfile, "%s", val);
     else if (!strcmp(key, "log_dir"))          snprintf(g_logdir, sizeof g_logdir, "%s", val);
     else if (!strcmp(key, "block_dir"))        snprintf(g_blockdir, sizeof g_blockdir, "%s", val);
-    else
-        logf_("config %s:%d: unknown key %s (ignored)", path, lineno);
+    else {
+        logf_("config %s:%d: unknown key %s (ignored)", path, lineno, key);
+        return;
+    }
+    if (!from_file) note_override(key);
 }
 
-// Flat "key: value" (config.yaml style; "key = value" also accepted), '#' comments.
+// config.yaml style: "key: value" ("key = value" also accepted), '#' comments, quoted values, and lists
+// ("key:" followed by "  - item" lines, or "key: [a, b]", or "key: a, b").
 static int cfg_parse_file(const char *path)
 {
     FILE *f = fopen(path, "r");
@@ -2967,37 +4258,44 @@ static int cfg_parse_file(const char *path)
         logf_("cannot open config file %s: %s", path, strerror(errno));
         return -1;
     }
-    char line[1024];
+    char line[2048];
+    char listkey[64] = "";
     int lineno = 0;
     while (fgets(line, sizeof line, f)) {
         lineno++;
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == 0 || *p == '\n') continue;
-        char *eq = strchr(p, ':');
-        if (!eq) eq = strchr(p, '=');
-        if (!eq) {
+        if (*p == '#' || *p == 0 || *p == '\n' || *p == '\r') continue;
+        if (*p == '-' && (p[1] == ' ' || p[1] == '\t')) {
+            if (!strcmp(listkey, "backup_nodes")) cfg_add_backup(p + 2);
+            else logf_("config %s:%d: list item outside a list (ignored)", path, lineno);
+            continue;
+        }
+        listkey[0] = 0;
+        char *eq = p + strcspn(p, ":=");
+        if (!*eq) {
             logf_("config %s:%d: expected key: value", path, lineno);
             continue;
         }
         *eq = 0;
         char *key = p;
         char *val = eq + 1;
-        while (key[0] && key[strlen(key) - 1] == ' ') key[strlen(key) - 1] = 0;
-        while (*val == ' ' || *val == '\t') val++;
-        char *end = val + strlen(val);
-        while (end > val && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) *--end = 0;
-        // Inline comment.
-        char *cm = strchr(val, '#');
-        if (cm) {
-            *cm = 0;
-            while (*val && val[strlen(val) - 1] == ' ') val[strlen(val) - 1] = 0;
+        size_t kl = strlen(key);
+        while (kl > 0 && (key[kl - 1] == ' ' || key[kl - 1] == '\t')) key[--kl] = 0;
+        cfg_value(val);
+        if (!val[0]) {
+            snprintf(listkey, sizeof listkey, "%.63s", key); // a list may follow
+            if (!strcmp(key, "backup_nodes")) { cfg.nbackup = 0; continue; }
         }
         cfg_set_kv(key, val, path, lineno);
     }
     fclose(f);
     // Credentials in a world-readable config file: refuse to start.
-    if (cfg.rpc_pass[0] || cfg.rpc_user[0] || cfg.rpc_cookie[0]) {
+    int creds = cfg.rpc_pass[0] || cfg.rpc_user[0] || cfg.rpc_cookie[0];
+    for (int i = 0; i < cfg.nbackup; i++)
+        if (strchr(cfg.backup_nodes[i], '@')) creds = 1;
+    if (strchr(cfg.rpc_url, '@')) creds = 1;
+    if (creds) {
         struct stat st;
         if (stat(path, &st) == 0 && (st.st_mode & (S_IRGRP | S_IROTH))) {
             logf_("config file %s holds RPC credentials and is readable by group/others "
@@ -3009,19 +4307,19 @@ static int cfg_parse_file(const char *path)
 }
 
 // Environment overrides the config file (and static defaults).
-// Environment overrides the config file (and static defaults).
 // Every config key can come from MCA_<KEY> (upper-cased).
 static void cfg_apply_env(void)
 {
     static const char *keys[] = {
         "listen", "stratum_port", "prom_port", "prom_host", "print_stats",
         "log_stats", "show_address", "min_share_diff", "init_share_diff",
-        "shares_per_min", "var_diff", "extranonce_size", "max_workers",
+        "shares_per_min", "var_diff", "auto_tune", "extranonce_size", "max_workers",
         "max_conns_per_ip", "idle_timeout_s", "stall_timeout_s",
         "verifier_threads", "share_queue", "poll_timeout", "rpc_url",
         "rpc_cookie_file", "rpc_cookie", "rpc_user", "rpc_pass",
         "payout_address", "log_to_file", "log_dir", "block_dir",
-        "dev_fee",
+        "dev_fee", "backup_nodes", "solo_mining", "rolling_stats", "var_diff_stats",
+        "remove_disconnected_from_stats", "tui", "color",
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
         char en[64];
@@ -3031,6 +4329,789 @@ static void cfg_apply_env(void)
         const char *e = getenv(en);
         if (e && e[0]) cfg_set_kv(keys[i], e, "<env>", 0);
     }
+}
+
+// A value for the config file: quoted when it would not read back as it is.
+static void yval(FILE *f, const char *v)
+{
+    size_t n = strlen(v);
+    int q = n == 0 || strpbrk(v, "#\"'\\") || v[0] == ' ' || v[n - 1] == ' ' || v[0] == '-' || v[0] == '[';
+    if (!q) { fputs(v, f); return; }
+    fputc('"', f);
+    for (const char *p = v; *p; p++) {
+        if (*p == '"' || *p == '\\') fputc('\\', f);
+        fputc(*p, f);
+    }
+    fputc('"', f);
+}
+
+static void ysecret(FILE *f, const char *key, const char *val, int in_file, const char *envname)
+{
+    if (in_file) {
+        fprintf(f, "%s: ", key);
+        yval(f, val);
+        fputc('\n', f);
+    } else if (val[0]) {
+        fprintf(f, "# %s: set by the environment (%s) or the command line; not written here\n", key, envname);
+    } else {
+        fprintf(f, "# %s:\n", key);
+    }
+}
+
+// Writes the settings to path as a commented config file (mode 0600: it may hold node logins). The file it
+// replaces is kept once as <path>.bak. Returns 0, or -1 with the reason in msg.
+static int cfg_save(const cfg_t *c, const char *path, char *msg, size_t msgn)
+{
+    if (!path || !path[0]) { snprintf(msg, msgn, "no config file path"); return -1; }
+    char bak[600], tmp[600];
+    snprintf(bak, sizeof bak, "%s.bak", path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    struct stat st;
+    if (stat(bak, &st) != 0 && stat(path, &st) == 0) { // keep the first version once
+        FILE *in = fopen(path, "r");
+        int bfd = open(bak, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (in && bfd >= 0) {
+            char buf[4096];
+            size_t k;
+            while ((k = fread(buf, 1, sizeof buf, in)) > 0)
+                if (write(bfd, buf, k) != (ssize_t)k) break;
+        }
+        if (in) fclose(in);
+        if (bfd >= 0) close(bfd);
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) { snprintf(msg, msgn, "cannot write %.200s: %s", tmp, strerror(errno)); return -1; }
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); snprintf(msg, msgn, "cannot write %.200s", tmp); return -1; }
+    fprintf(f, "# mercabridge %s configuration. Written by the bridge (W in the settings screen); the comments are\n", MB_VER);
+    fprintf(f, "# written again on every save. Any key can also be set in the environment as MCA_<KEY>\n");
+    fprintf(f, "# (for example MCA_RPC_URL); the environment wins over this file, the command line over both.\n\n");
+
+    fprintf(f, "# --- node ---------------------------------------------------------------------\n");
+    fprintf(f, "# rpc_url: the Mercatura node the bridge mines on (JSON-RPC; mainnet port 27776).\n");
+    ysecret(f, "rpc_url", c->rpc_url, g_secret_in_file[SEC_URL], "MCA_RPC_URL");
+    fprintf(f, "# How the bridge logs in to the node: rpc_cookie (the node's .cookie file, read again on\n");
+    fprintf(f, "# every call) or rpc_user + rpc_pass.\n");
+    ysecret(f, "rpc_cookie", c->rpc_cookie, g_secret_in_file[SEC_COOKIE], "MCA_RPC_COOKIE");
+    ysecret(f, "rpc_user", c->rpc_user, g_secret_in_file[SEC_USER], "MCA_RPC_USER");
+    ysecret(f, "rpc_pass", c->rpc_pass, g_secret_in_file[SEC_PASS], "MCA_RPC_PASS");
+    fprintf(f, "# backup_nodes: used in this order when the node above is down or not synced; the bridge goes\n");
+    fprintf(f, "# back up the list once a node there is healthy again. A node on another machine needs its own\n");
+    fprintf(f, "# login in the URL (rpcauth on that node): http://user:password@192.168.1.20:27776\n");
+    if (c->nbackup == 0) {
+        fprintf(f, "backup_nodes: []\n");
+        fprintf(f, "#  - http://user:password@192.168.1.20:27776\n");
+    } else {
+        fprintf(f, "backup_nodes:\n");
+        for (int i = 0; i < c->nbackup; i++) {
+            fprintf(f, "  - ");
+            yval(f, c->backup_nodes[i]);
+            fputc('\n', f);
+        }
+    }
+    fprintf(f, "# payout_address: your MCA address; every block pays here (checked against the node at start).\n");
+    ysecret(f, "payout_address", c->payout_address, g_secret_in_file[SEC_PAYOUT], "MCA_PAYOUT_ADDRESS");
+
+    fprintf(f, "\n# --- miners ---------------------------------------------------------------------\n");
+    fprintf(f, "# listen: the address and port your rigs connect to. Needs a restart.\n");
+    fprintf(f, "listen: %s\n", c->listen);
+    fprintf(f, "# var_diff (auto_tune): the bridge picks each rig's share difficulty so that it sends about\n");
+    fprintf(f, "# shares_per_min shares a minute. Off: every rig keeps init_share_diff.\n");
+    fprintf(f, "var_diff: %s\n", c->var_diff ? "true" : "false");
+    fprintf(f, "shares_per_min: %g\n", c->shares_per_min);
+    fprintf(f, "# init_share_diff: the share difficulty a rig starts with. 0 = worked out from the network rate.\n");
+    fprintf(f, "# Units: 1.0 = 2^32 hashes per share.\n");
+    fprintf(f, "init_share_diff: %g\n", c->init_share_diff);
+    fprintf(f, "# min_share_diff: the lowest share difficulty the bridge will use.\n");
+    fprintf(f, "min_share_diff: %g\n", c->min_share_diff);
+    fprintf(f, "# solo_mining: rigs get the network difficulty, so they only report blocks. Blocks are found and\n");
+    fprintf(f, "# sent to the node the same either way; off gives steady hashrate readings.\n");
+    fprintf(f, "solo_mining: %s\n", c->solo_mining ? "true" : "false");
+    fprintf(f, "# extranonce_size: extranonce2 bytes, 1..8. Needs a restart.\n");
+    fprintf(f, "extranonce_size: %d\n", c->en2sz);
+    fprintf(f, "# dev_fee: percent of each block reward paid to the developer (0 = off). Needs a restart.\n");
+    fprintf(f, "dev_fee: %g\n", c->dev_fee);
+
+    fprintf(f, "\n# --- limits and timeouts (need a restart) ------------------------------------------\n");
+    fprintf(f, "max_workers: %d\n", c->max_workers);
+    fprintf(f, "max_conns_per_ip: %d\n", c->max_conns_per_ip);
+    fprintf(f, "idle_timeout_s: %d\n", c->idle_timeout_s);
+    fprintf(f, "stall_timeout_s: %d\n", c->stall_timeout_s);
+    fprintf(f, "verifier_threads: %d\n", c->verifier_threads);
+    fprintf(f, "share_queue: %d\n", c->share_queue);
+    fprintf(f, "poll_timeout: %d\n", c->poll_timeout);
+
+    fprintf(f, "\n# --- screen, log and metrics ----------------------------------------------------\n");
+    fprintf(f, "# tui: full-screen text interface when started in a terminal. Under systemd or a pipe the\n");
+    fprintf(f, "# bridge prints the plain stats table instead.\n");
+    fprintf(f, "tui: %s\n", c->tui ? "true" : "false");
+    fprintf(f, "# color: auto (in a terminal, unless NO_COLOR is set), true or false.\n");
+    fprintf(f, "color: %s\n", c->color == 2 ? "auto" : c->color ? "true" : "false");
+    fprintf(f, "# print_stats: the stats table on the screen every 10 s (when the text interface is off).\n");
+    fprintf(f, "print_stats: %s\n", c->print_stats ? "true" : "false");
+    fprintf(f, "# log_stats: the stats table in the log file every 10 s.\n");
+    fprintf(f, "log_stats: %s\n", c->log_stats ? "true" : "false");
+    fprintf(f, "# rolling_stats: share counts in the table cover the last 24 h instead of since the start.\n");
+    fprintf(f, "rolling_stats: %s\n", c->rolling_stats ? "true" : "false");
+    fprintf(f, "# var_diff_stats: log every share difficulty change and the vardiff table.\n");
+    fprintf(f, "var_diff_stats: %s\n", c->var_diff_stats ? "true" : "false");
+    fprintf(f, "# remove_disconnected_from_stats: drop a rig's row when it disconnects (otherwise it stays a day).\n");
+    fprintf(f, "remove_disconnected_from_stats: %s\n", c->remove_disconnected ? "true" : "false");
+    fprintf(f, "# show_address: print the full payout address in the log and on the screen.\n");
+    fprintf(f, "show_address: %s\n", c->show_address ? "true" : "false");
+    fprintf(f, "# prom_host / prom_port: Prometheus metrics and /readyz (prom_port 0 = off). Needs a restart.\n");
+    fprintf(f, "prom_host: %s\n", c->prom_host);
+    fprintf(f, "prom_port: %d\n", c->prom_port);
+    fprintf(f, "# log_dir: where mercabridge.log goes; block_dir: where refused blocks are saved.\n");
+    fprintf(f, "log_dir: ");
+    yval(f, g_logdir);
+    fputc('\n', f);
+    if (g_logfile[0]) { fprintf(f, "log_to_file: "); yval(f, g_logfile); fputc('\n', f); }
+    if (g_blockdir[0]) { fprintf(f, "block_dir: "); yval(f, g_blockdir); fputc('\n', f); }
+    if (fclose(f) != 0) { snprintf(msg, msgn, "cannot write %.200s", tmp); unlink(tmp); return -1; }
+    if (rename(tmp, path) != 0) {
+        snprintf(msg, msgn, "cannot replace %.200s: %s", path, strerror(errno));
+        unlink(tmp);
+        return -1;
+    }
+    snprintf(msg, msgn, "saved to %.200s", path);
+    if (g_noverride) {
+        size_t ml = strlen(msg);
+        snprintf(msg + ml, msgn - ml, " (the environment or command line also sets");
+        for (int i = 0; i < g_noverride && strlen(msg) + 40 < msgn; i++) {
+            ml = strlen(msg);
+            snprintf(msg + ml, msgn - ml, "%s %.39s", i ? "," : "", g_override[i]);
+        }
+        ml = strlen(msg);
+        snprintf(msg + ml, msgn - ml, ", and wins)");
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- text interface: settings
+
+enum { T_BOOL, T_INT, T_DBL, T_STR, T_URL, T_NODES, T_COLOR, T_INIT };
+
+typedef struct {
+    const char *key, *label;
+    int level;   // 0 = changes whether or how well you mine, 1 = changes readings or load, 2 = the screen or log only
+    int restart; // takes effect after a restart
+    int type;
+    const char *about, *matters;
+} sitem_t;
+
+static const int LEVEL_STYLE[3] = { S_BRED, S_BYELLOW, S_GREEN };
+
+static const sitem_t SITEMS[] = {
+    {"var_diff", "Auto-tune share difficulty", 1, 0, T_BOOL,
+     "Your rigs report their work to the bridge as 'shares'. The share difficulty decides how much work goes into "
+     "each one. With auto-tune on, the bridge sets it for every rig by itself, so a small rig and a big rig both "
+     "report a few times a minute. Every share is checked for a block whatever its difficulty, so no block is ever "
+     "missed because of it. Off: every rig uses the 'Starting share difficulty' below and keeps it.",
+     "Only affects the hashrate readings and the bridge's CPU use, not what you earn. Leave it on."},
+    {"shares_per_min", "Shares per minute to aim for", 1, 0, T_INT,
+     "How often each rig reports in, when auto-tune is on. The bridge works out a rig's hashrate by counting its "
+     "shares, like timing a runner by counting laps: more shares give steadier numbers sooner. Each share costs the "
+     "bridge one MercaHash check, about 30 milliseconds of CPU, so 20 a minute from a few rigs is light; hundreds "
+     "of rigs at 60 a minute would need more verifier threads.",
+     "Only affects how smooth the hashrate numbers are and the bridge's CPU use, not what you earn. 10-30 is good."},
+    {"init_share_diff", "Starting share difficulty", 1, 0, T_INIT,
+     "The share difficulty a rig gets the moment it connects. auto works it out from the network's hashrate. With "
+     "auto-tune on, the bridge replaces it within a few minutes, so it hardly matters. With auto-tune off, every rig "
+     "keeps it for good: too low and fast rigs flood the bridge with shares, too high and slow rigs show no "
+     "hashrate. Difficulty 1 = about 4.29 GH of work per share. Type auto, or a number.",
+     "Hardly matters with auto-tune on. Leave it at auto."},
+    {"min_share_diff", "Lowest share difficulty", 1, 0, T_DBL,
+     "Auto-tune never goes below this, and neither does a miner that asks for its own difficulty (d=<diff> as the "
+     "password, or suggest_difficulty). Too low lets a fast rig send far more shares than the bridge needs.",
+     "Hardly matters. Leave it at 1e-06."},
+    {"solo_mining", "Solo difficulty (blocks only)", 1, 0, T_BOOL,
+     "On: rigs get the network difficulty, so they only report results good enough to be a block. The bridge then "
+     "hears from each rig a few times a day at most, so the hashrate numbers jump about and take a long time to "
+     "settle. Off: rigs also report smaller results (shares), which is what the hashrate numbers come from. Blocks "
+     "are found and sent to the node exactly the same either way.",
+     "Does not change what you earn. Off gives steady hashrate numbers."},
+    {"rpc_url", "Main node", 0, 0, T_URL,
+     "The Mercatura node the bridge gets work from and sends your blocks to, as http://address:port (the mainnet "
+     "RPC port is 27776). It logs in with the cookie file or rpc_user/rpc_pass from the config. If it is wrong or "
+     "down, and there is no working backup node, your rigs sit idle.",
+     "Important. Your rigs only mine while this (or a backup) is working and synced."},
+    {"backup_nodes", "Backup nodes", 0, 0, T_NODES,
+     "Spare nodes, like backup pools in a miner, separated by commas. If the main node stops answering or falls out "
+     "of sync, the bridge moves to the first working backup within about 10 seconds, and moves back when the main "
+     "node has been healthy for 15 seconds. A node on another machine needs its own login in the URL: "
+     "http://user:password@192.168.1.20:27776. Empty = no backup: if the main node fails, mining stops until it is "
+     "back.",
+     "Worth setting if you have a second node. Keeps you mining when the main node fails."},
+    {"dev_fee", "Developer fee (percent)", 0, 1, T_DBL,
+     "Part of each block reward paid to the bridge's developer, as a second output of the block's coinbase. "
+     "0 = off: then 100% of every block goes to your payout address and nothing else changes. Takes effect after "
+     "you save (W) and restart the bridge.",
+     "Changes what you earn by this percentage of each block you find."},
+    {"rolling_stats", "Share counts cover", 2, 0, T_BOOL,
+     "What the Accepted, Stale and Invalid numbers in the rig table count: the last 24 hours, or everything since "
+     "the bridge started.",
+     "Display only. Changes nothing about mining."},
+    {"remove_disconnected_from_stats", "Remove disconnected rigs", 2, 0, T_BOOL,
+     "On: a rig's row disappears from the table when it disconnects. Off: it stays for a day, dimmed and marked "
+     "offline, so you can see a rig has dropped out.",
+     "Display only. Changes nothing about mining."},
+    {"var_diff_stats", "Log difficulty changes", 2, 0, T_BOOL,
+     "Writes a line in the log each time auto-tune changes a rig's share difficulty, and the vardiff table every "
+     "10 seconds. Useful for checking auto-tune; otherwise it just fills the log.",
+     "Log only. Changes nothing about mining."},
+    {"log_stats", "Stats table in the log file", 2, 0, T_BOOL,
+     "Writes the summary and the rig table to the log file every 10 seconds, so you can look back at them later.",
+     "Log only. Changes nothing about mining."},
+    {"color", "Colours", 2, 0, T_COLOR,
+     "Colour on this screen and in the stats table printed to a terminal: green is fine, yellow is worth a look, "
+     "red needs attention, dim is not in use. auto = on in a terminal unless NO_COLOR is set. The log file never "
+     "gets colour codes.",
+     "Display only. Changes nothing about mining."},
+    {"listen", "Stratum address and port", 0, 1, T_STR,
+     "The address and port your rigs connect to (in a miner: this-machine:port). 0.0.0.0:3333 means port 3333 on "
+     "every network address of this machine. If you change it, every rig has to be pointed at the new port. Takes "
+     "effect after you save (W) and restart the bridge.",
+     "Important. Rigs can only connect here. Only change it if you also change your rigs."},
+    {"prom_port", "Prometheus port", 2, 1, T_INT,
+     "Serves the bridge's numbers for Prometheus/Grafana dashboards, and /readyz for health checks. 0 = off. Takes "
+     "effect after you save (W) and restart the bridge.",
+     "Only needed for dashboards or health checks."},
+};
+#define NSITEMS (int)(sizeof SITEMS / sizeof SITEMS[0])
+
+// A node URL with any login replaced by ***.
+static void url_masked(const char *url, char *out, size_t n)
+{
+    const char *se = strstr(url, "://");
+    const char *start = se ? se + 3 : url;
+    const char *end = start + strcspn(start, "/");
+    const char *at = NULL;
+    for (const char *p = start; p < end; p++)
+        if (*p == '@') at = p;
+    if (!at) snprintf(out, n, "%s", url);
+    else snprintf(out, n, "%.*s***@%s", (int)(start - url), url, at + 1);
+}
+
+static void sitem_get(const sitem_t *it, const cfg_t *c, char *out, size_t n)
+{
+    const char *k = it->key;
+    out[0] = 0;
+    if (!strcmp(k, "var_diff")) snprintf(out, n, "%s", c->var_diff ? "on" : "off");
+    else if (!strcmp(k, "shares_per_min")) snprintf(out, n, "%g", c->shares_per_min);
+    else if (!strcmp(k, "init_share_diff")) {
+        if (c->init_share_diff > 0) snprintf(out, n, "%.4g", c->init_share_diff);
+        else snprintf(out, n, "auto (%.4g now)", g_init_diff);
+    }
+    else if (!strcmp(k, "min_share_diff")) snprintf(out, n, "%.4g", c->min_share_diff);
+    else if (!strcmp(k, "solo_mining")) snprintf(out, n, "%s", c->solo_mining ? "on" : "off");
+    else if (!strcmp(k, "rpc_url")) url_masked(c->rpc_url, out, n);
+    else if (!strcmp(k, "backup_nodes")) {
+        if (!c->nbackup) snprintf(out, n, "(none)");
+        for (int i = 0; i < c->nbackup; i++) {
+            char m[300];
+            url_masked(c->backup_nodes[i], m, sizeof m);
+            size_t l = strlen(out);
+            snprintf(out + l, n - l, "%s%s", i ? ", " : "", m);
+        }
+    }
+    else if (!strcmp(k, "dev_fee")) snprintf(out, n, c->dev_fee > 0 ? "%.2f" : "0 (off)", c->dev_fee);
+    else if (!strcmp(k, "rolling_stats")) snprintf(out, n, "%s", c->rolling_stats ? "last 24 h" : "since the start");
+    else if (!strcmp(k, "remove_disconnected_from_stats")) snprintf(out, n, "%s", c->remove_disconnected ? "on" : "off");
+    else if (!strcmp(k, "var_diff_stats")) snprintf(out, n, "%s", c->var_diff_stats ? "on" : "off");
+    else if (!strcmp(k, "log_stats")) snprintf(out, n, "%s", c->log_stats ? "on" : "off");
+    else if (!strcmp(k, "color")) snprintf(out, n, "%s", c->color == 2 ? "auto" : c->color ? "on" : "off");
+    else if (!strcmp(k, "listen")) snprintf(out, n, "%s", c->listen);
+    else if (!strcmp(k, "prom_port")) snprintf(out, n, c->prom_port > 0 ? "%d" : "0 (off)", c->prom_port);
+}
+
+static void sitem_toggle(const sitem_t *it, cfg_t *c)
+{
+    const char *k = it->key;
+    if (!strcmp(k, "var_diff")) c->var_diff = !c->var_diff;
+    else if (!strcmp(k, "solo_mining")) c->solo_mining = !c->solo_mining;
+    else if (!strcmp(k, "rolling_stats")) c->rolling_stats = !c->rolling_stats;
+    else if (!strcmp(k, "remove_disconnected_from_stats")) c->remove_disconnected = !c->remove_disconnected;
+    else if (!strcmp(k, "var_diff_stats")) c->var_diff_stats = !c->var_diff_stats;
+    else if (!strcmp(k, "log_stats")) c->log_stats = !c->log_stats;
+    else if (!strcmp(k, "color")) c->color = c->color == 2 ? 1 : c->color == 1 ? 0 : 2;
+}
+
+static int is_listen_addr(const char *s)
+{
+    const char *c = strrchr(s, ':');
+    if (!c) return 0;
+    char *e;
+    long p = strtol(c + 1, &e, 10);
+    if (*e || p < 1 || p > 65535) return 0;
+    char host[64];
+    size_t hl = (size_t)(c - s);
+    if (hl == 0) return 1;
+    if (hl >= sizeof host) return 0;
+    memcpy(host, s, hl);
+    host[hl] = 0;
+    struct in_addr ia;
+    return !strcmp(host, "*") || inet_pton(AF_INET, host, &ia) == 1;
+}
+
+// Sets a typed value. Returns 0, or -1 with what to type in err.
+static int sitem_set(const sitem_t *it, cfg_t *c, const char *in, char *err, size_t errn)
+{
+    const char *k = it->key;
+    char *e;
+    if (!strcmp(k, "shares_per_min")) {
+        long v = strtol(in, &e, 10);
+        if (*e || v < 1 || v > 600) { snprintf(err, errn, "enter a number from 1 to 600"); return -1; }
+        c->shares_per_min = (double)v;
+    } else if (!strcmp(k, "init_share_diff")) {
+        if (!strcasecmp(in, "auto") || !strcmp(in, "0")) { c->init_share_diff = 0; return 0; }
+        double v = strtod(in, &e);
+        if (*e || !(v >= 1e-12 && v <= 1e6)) { snprintf(err, errn, "enter auto, or a difficulty such as 0.0001"); return -1; }
+        c->init_share_diff = v;
+    } else if (!strcmp(k, "min_share_diff")) {
+        double v = strtod(in, &e);
+        if (*e || !(v >= 1e-12 && v <= 1e3)) { snprintf(err, errn, "enter a difficulty such as 1e-06"); return -1; }
+        c->min_share_diff = v;
+    } else if (!strcmp(k, "rpc_url")) {
+        nodeaddr_t a;
+        char pe[120];
+        if (strlen(in) >= sizeof c->rpc_url) { snprintf(err, errn, "too long"); return -1; }
+        if (node_parse_url(in, &a, pe, sizeof pe) < 0) { snprintf(err, errn, "%s (example: http://127.0.0.1:27776)", pe); return -1; }
+        snprintf(c->rpc_url, sizeof c->rpc_url, "%.255s", in);
+    } else if (!strcmp(k, "backup_nodes")) {
+        char buf[2048], list[MAX_NODES - 1][256];
+        int n = 0;
+        snprintf(buf, sizeof buf, "%s", in);
+        char *save = NULL;
+        for (char *tok = strtok_r(buf, ", ", &save); tok; tok = strtok_r(NULL, ", ", &save)) {
+            nodeaddr_t a;
+            char pe[120];
+            if (node_parse_url(tok, &a, pe, sizeof pe) < 0) { snprintf(err, errn, "%.60s: %s", tok, pe); return -1; }
+            if (n >= MAX_NODES - 1) { snprintf(err, errn, "at most %d backup nodes", MAX_NODES - 1); return -1; }
+            snprintf(list[n++], sizeof list[0], "%s", tok);
+        }
+        memcpy(c->backup_nodes, list, sizeof list);
+        for (int i = n; i < MAX_NODES - 1; i++) c->backup_nodes[i][0] = 0;
+        c->nbackup = n;
+    } else if (!strcmp(k, "dev_fee")) {
+        double v = strtod(in, &e);
+        if (*e || !(v >= 0 && v <= DEV_FEE_MAX)) { snprintf(err, errn, "enter a percentage from 0 to %g", DEV_FEE_MAX); return -1; }
+        c->dev_fee = v;
+    } else if (!strcmp(k, "listen")) {
+        if (strlen(in) >= sizeof c->listen || !is_listen_addr(in)) { snprintf(err, errn, "enter address:port, for example 0.0.0.0:3333"); return -1; }
+        snprintf(c->listen, sizeof c->listen, "%.127s", in);
+    } else if (!strcmp(k, "prom_port")) {
+        long v = strtol(in, &e, 10);
+        if (*e || v < 0 || v > 65535) { snprintf(err, errn, "enter a port, or 0 for off"); return -1; }
+        c->prom_port = (int)v;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- text interface: screens and keys
+
+enum { V_MAIN, V_SETTINGS, V_LOG };
+enum { K_NONE, K_UP, K_DOWN, K_ENTER, K_ESC, K_BACKSPACE, K_CTRLC, K_PGUP, K_PGDN, K_RUNE };
+
+typedef struct {
+    int view, sel, editing, confirm, scroll;
+    char edit[512];
+    char msg[400];
+    int msgbad;
+    time_t msgtime;
+    cfg_t ui;        // the settings as shown and edited; applied to the running bridge through cfg_request
+    int unsaved;
+} tui_t;
+
+static void tui_say(tui_t *t, int bad, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void tui_say(tui_t *t, int bad, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(t->msg, sizeof t->msg, fmt, ap);
+    va_end(ap);
+    t->msgbad = bad;
+    t->msgtime = time(NULL);
+}
+
+static void tui_changed(tui_t *t, const sitem_t *it)
+{
+    t->unsaved = 1;
+    cfg_request(&t->ui);
+    if (it->restart) tui_say(t, 0, "changed - press W to save, then restart the bridge for it to take effect");
+    else tui_say(t, 0, "applied - press W to keep it after a restart");
+}
+
+// Handles one key. Returns 1 when the user stops the bridge.
+static int tui_key(tui_t *t, int k, int r)
+{
+    if (k == K_CTRLC) return 1;
+    if (t->confirm) {
+        t->confirm = 0;
+        if (k == K_RUNE && (r == 'y' || r == 'Y')) return 1;
+        t->msg[0] = 0;
+        return 0;
+    }
+    if (t->editing) {
+        const sitem_t *it = &SITEMS[t->sel];
+        size_t l = strlen(t->edit);
+        if (k == K_ESC) t->editing = 0;
+        else if (k == K_BACKSPACE) { if (l) t->edit[l - 1] = 0; }
+        else if (k == K_ENTER) {
+            char err[200], v[512];
+            snprintf(v, sizeof v, "%s", t->edit);
+            char *p = v;
+            while (*p == ' ') p++;
+            size_t vl = strlen(p);
+            while (vl && p[vl - 1] == ' ') p[--vl] = 0;
+            cfg_t tmp = t->ui;
+            if (sitem_set(it, &tmp, p, err, sizeof err) < 0) { tui_say(t, 1, "%s", err); return 0; }
+            t->ui = tmp;
+            t->editing = 0;
+            tui_changed(t, it);
+        } else if (k == K_RUNE && r >= 32 && r < 127 && l < sizeof t->edit - 1) {
+            t->edit[l] = (char)r;
+            t->edit[l + 1] = 0;
+        }
+        return 0;
+    }
+    int lower = (k == K_RUNE && r >= 'A' && r <= 'Z') ? r + 32 : r;
+    if (t->view == V_SETTINGS) {
+        if (k == K_UP) t->sel = (t->sel + NSITEMS - 1) % NSITEMS;
+        else if (k == K_DOWN) t->sel = (t->sel + 1) % NSITEMS;
+        else if (k == K_ENTER || (k == K_RUNE && r == ' ')) {
+            const sitem_t *it = &SITEMS[t->sel];
+            if (it->type == T_BOOL || it->type == T_COLOR) {
+                sitem_toggle(it, &t->ui);
+                tui_changed(t, it);
+            } else {
+                char v[512];
+                sitem_get(it, &t->ui, v, sizeof v);
+                t->editing = 1;
+                // a value with a login (shown as ***) or a placeholder starts empty: type it in full
+                if (v[0] == '(' || strstr(v, "***") || !strncmp(v, "auto", 4) || strstr(v, "(off)")) t->edit[0] = 0;
+                else snprintf(t->edit, sizeof t->edit, "%s", v);
+            }
+        } else if (k == K_RUNE && lower == 'w') {
+            char m[400];
+            if (cfg_save(&t->ui, g_cfgpath, m, sizeof m) < 0) tui_say(t, 1, "could not save: %s", m);
+            else {
+                t->unsaved = 0;
+                tui_say(t, 0, "%s", m);
+                logf_("settings %s", m);
+            }
+        } else if (k == K_ESC || (k == K_RUNE && (lower == 'b' || lower == 's' || lower == 'q'))) {
+            t->view = V_MAIN;
+        }
+    } else if (t->view == V_LOG) {
+        if (k == K_UP) t->scroll++;
+        else if (k == K_DOWN) { if (t->scroll > 0) t->scroll--; }
+        else if (k == K_PGUP) t->scroll += 15;
+        else if (k == K_PGDN) { t->scroll -= 15; if (t->scroll < 0) t->scroll = 0; }
+        else if (k == K_ESC || (k == K_RUNE && (lower == 'b' || lower == 'l' || lower == 'q'))) {
+            t->view = V_MAIN;
+            t->scroll = 0;
+        }
+    } else {
+        if (k == K_RUNE && lower == 's') t->view = V_SETTINGS;
+        else if (k == K_RUNE && lower == 'l') { t->view = V_LOG; t->scroll = 0; }
+        else if (k == K_UP) { if (t->scroll > 0) t->scroll--; }
+        else if (k == K_DOWN) t->scroll++;
+        else if (k == K_RUNE && lower == 'q') {
+            t->confirm = 1;
+            tui_say(t, 1, "Stop the bridge? Rigs will lose their connection. Press Y to stop, any other key to carry on.");
+        }
+    }
+    return 0;
+}
+
+// Splits the bytes of one read from the terminal into key presses.
+static int tui_parse_keys(const unsigned char *b, int n, int *keys, int *runes, int max)
+{
+    int m = 0;
+    for (int i = 0; i < n && m < max; i++) {
+        unsigned char c = b[i];
+        int k = K_NONE, r = 0;
+        if (c == 0x1b) {
+            if (i + 2 < n && (b[i + 1] == '[' || b[i + 1] == 'O')) {
+                switch (b[i + 2]) {
+                case 'A': k = K_UP; break;
+                case 'B': k = K_DOWN; break;
+                case '5': k = K_PGUP; break;
+                case '6': k = K_PGDN; break;
+                }
+                i += 2;
+                while (i + 1 < n && b[i] != '~' && !(b[i] >= 'A' && b[i] <= 'Z')) i++; // rest of a longer sequence
+            } else {
+                k = K_ESC;
+            }
+        } else if (c == 3) k = K_CTRLC;
+        else if (c == '\r' || c == '\n') k = K_ENTER;
+        else if (c == 0x7f || c == 8) k = K_BACKSPACE;
+        else if (c >= 32 && c < 127) { k = K_RUNE; r = c; }
+        if (k != K_NONE) { keys[m] = k; runes[m] = r; m++; }
+    }
+    return m;
+}
+
+// Word-wraps s into lines of at most w columns.
+static void wrap_lines(lines_t *L, const char *s, int w, int st)
+{
+    if (w < 20) w = 20;
+    const char *p = s;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        int len = (int)strlen(p);
+        int cut = len;
+        if (len > w) {
+            cut = w;
+            while (cut > 0 && p[cut] != ' ') cut--;
+            if (cut == 0) cut = w;
+        }
+        sline_t *l = ln_new(L);
+        sl_add(l, st, " %.*s", cut, p);
+        p += cut;
+    }
+}
+
+static int log_style(const char *s)
+{
+    if (strstr(s, "BLOCK FOUND") && strstr(s, "-> accepted")) return S_BGREEN;
+    if (strstr(s, "BLOCK FOUND") || strstr(s, "FAILED") || strstr(s, "failed") || strstr(s, "not answering") ||
+        strstr(s, "error") || strstr(s, "refus"))
+        return S_RED;
+    if (strstr(s, "switching node") || strstr(s, "not ready") || strstr(s, "stalled") || strstr(s, "timeout") ||
+        strstr(s, "paused"))
+        return S_YELLOW;
+    if (strstr(s, "is synced") || strstr(s, "answering again") || strstr(s, "using node")) return S_GREEN;
+    return S_DIM;
+}
+
+static void tui_footer(lines_t *F, tui_t *t, const char *keys)
+{
+    sline_t *l = ln_new(F);
+    if (t->msg[0] && (t->confirm || time(NULL) - t->msgtime < 8))
+        sl_add(l, t->msgbad ? S_BYELLOW : S_GREEN, " %s", t->msg);
+    l = ln_new(F);
+    sl_add(l, S_REV, " %s ", keys);
+    if (t->unsaved) sl_add(l, S_YELLOW, "   (settings changed, not saved)");
+}
+
+// Builds the whole screen: h lines of w columns.
+static void tui_build(tui_t *t, int w, int h, lines_t *L)
+{
+    lines_t F = {0};
+    sline_t *l;
+    if (t->view == V_SETTINGS) {
+        l = ln_new(L);
+        sl_add(l, S_BYELLOW, " mercabridge %s - settings", MB_VER);
+        sl_rule(ln_new(L), w);
+        for (int i = 0; i < NSITEMS; i++) {
+            const sitem_t *it = &SITEMS[i];
+            l = ln_new(L);
+            char v[600];
+            sitem_get(it, &t->ui, v, sizeof v);
+            if (i == t->sel && t->editing) snprintf(v, sizeof v, "[%s_]", t->edit);
+            sl_add(l, i == t->sel ? S_BCYAN : S_NONE, "%s%-30s ", i == t->sel ? " > " : "   ", it->label);
+            sl_add(l, S_BOLD, "%s", v);
+            if (it->restart) sl_add(l, S_DIM, "  (needs restart)");
+        }
+        const sitem_t *it = &SITEMS[t->sel];
+        sl_rule(ln_new(L), w);
+        l = ln_new(L);
+        sl_add(l, S_BOLD, " %s", it->label);
+        wrap_lines(L, it->about, (w - 2) < 100 ? w - 2 : 100, S_CYAN);
+        l = ln_new(L);
+        sl_add(l, S_BOLD, " How much it matters: ");
+        sl_add(l, LEVEL_STYLE[it->level], "%s", it->matters);
+        sl_rule(ln_new(L), w);
+        l = ln_new(L);
+        sl_add(l, S_BOLD, " nodes, in the order they are used");
+        node_t nl[MAX_NODES];
+        int act = -1;
+        int nn = nodes_copy(nl, &act);
+        for (int i = 0; i < nn; i++) {
+            l = ln_new(L);
+            const char *state = "ready (synced)";
+            int st = S_GREEN;
+            char buf[200];
+            if (nl[i].bad_url) { snprintf(buf, sizeof buf, "bad URL: %s", nl[i].err); state = buf; st = S_RED; }
+            else if (!nl[i].checked) { state = "checking..."; st = S_DIM; }
+            else if (!nl[i].connected) { snprintf(buf, sizeof buf, "down: %s", nl[i].err); state = buf; st = S_RED; }
+            else if (!nl[i].synced) { snprintf(buf, sizeof buf, "answering, not synced: %s", nl[i].err); state = buf; st = S_YELLOW; }
+            char role[16];
+            node_role(i, role, sizeof role);
+            sl_add(l, S_NONE, "  %s%d. %-26s %-9s ", i == act ? "* " : "  ", i + 1, nl[i].a.show, role);
+            sl_add(l, st, "%s", state);
+            if (nl[i].connected && nl[i].blocks >= 0) sl_add(l, S_DIM, "  block %lld, %.0f ms", nl[i].blocks, nl[i].latency_ms);
+        }
+        l = ln_new(L);
+        sl_add(l, S_DIM, "  * = the node in use; checked every %d s", NODE_PROBE_S);
+        tui_footer(&F, t, t->editing ? "type the new value   Enter accept   Esc cancel"
+                                     : "Up/Down choose   Enter change   W save to the config file   Esc back");
+    } else if (t->view == V_LOG) {
+        l = ln_new(L);
+        sl_add(l, S_BYELLOW, " mercabridge %s - log", MB_VER);
+        sl_rule(ln_new(L), w);
+        int room = h - 4;
+        if (room < 1) room = 1;
+        char **ll = (char **)calloc((size_t)room, sizeof(char *));
+        int n = ll ? logring_tail(ll, room, t->scroll) : 0;
+        for (int i = 0; i < n; i++) {
+            l = ln_new(L);
+            sl_add(l, log_style(ll[i]) == S_DIM ? S_NONE : log_style(ll[i]), " %s", ll[i]);
+            free(ll[i]);
+        }
+        free(ll);
+        tui_footer(&F, t, "Up/Down/PgUp/PgDn scroll   Esc back");
+    } else {
+        snap_t s;
+        snap_collect(&s);
+        summary_lines(L, &s, 1, w);
+        sl_rule(ln_new(L), w);
+        int log_room = h >= 30 ? 5 : 2;
+        // header, rule, rows..., rule, total, rule, log, footer (2)
+        int room = h - L->n - 5 - log_room - 2;
+        if (room < 1) room = 1;
+        if (t->scroll > s.nrows - 1) t->scroll = s.nrows > 0 ? s.nrows - 1 : 0;
+        table_lines(L, &s, w, t->scroll, room, 1, 1);
+        sl_rule(ln_new(L), w);
+        char *ll[8];
+        int n = logring_tail(ll, log_room, 0);
+        for (int i = 0; i < n; i++) {
+            l = ln_new(L);
+            sl_add(l, log_style(ll[i]), " %s", ll[i]);
+            free(ll[i]);
+        }
+        snap_free(&s);
+        tui_footer(&F, t, "S settings   L log   Up/Down scroll   Q quit");
+    }
+    // pad the body so the footer sits on the last two lines
+    int body = h - F.n;
+    if (L->n > body) L->n = body;
+    while (L->n < body) ln_new(L);
+    for (int i = 0; i < F.n; i++) *ln_new(L) = F.v[i];
+    ln_free(&F);
+}
+
+// ---------------------------------------------------------------- text interface: terminal
+
+static struct termios g_tio_old;
+static atomic_int g_tio_saved = 0;
+static pthread_t g_tui_thr;
+static int g_tui_started = 0;
+
+static void tui_restore(void)
+{
+    if (!atomic_exchange(&g_tio_saved, 0)) return;
+    const char *s = "\x1b[0m\x1b[?25h\x1b[?1049l";
+    if (write(1, s, strlen(s)) < 0) { /* terminal gone */ }
+    tcsetattr(0, TCSAFLUSH, &g_tio_old);
+}
+
+static void write_all(int fd, const char *p, size_t n)
+{
+    while (n > 0) {
+        ssize_t k = write(fd, p, n);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) { usleep(1000); continue; }
+            return;
+        }
+        p += k;
+        n -= (size_t)k;
+    }
+}
+
+static void tui_draw(tui_t *t)
+{
+    struct winsize ws;
+    int w = 120, h = 30;
+    if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) { w = ws.ws_col; h = ws.ws_row; }
+    if (w < 40) w = 40;
+    if (w > SL_MAX) w = SL_MAX;
+    if (h < 12) h = 12;
+    int color = t->ui.color == 1 || (t->ui.color == 2 && !(getenv("NO_COLOR") && getenv("NO_COLOR")[0]));
+    lines_t L = {0};
+    tui_build(t, w, h, &L);
+    size_t cap = (size_t)L.n * ((size_t)w * 12 + 4) + 16;
+    char *out = (char *)malloc(cap);
+    if (out) {
+        size_t o = (size_t)snprintf(out, cap, "\x1b[H");
+        for (int i = 0; i < L.n; i++) {
+            if (i) { out[o++] = '\r'; out[o++] = '\n'; }
+            o += sl_emit(&L.v[i], w, color, out + o, cap - o);
+        }
+        write_all(1, out, o);
+        free(out);
+    }
+    ln_free(&L);
+}
+
+static void *tui_thread(void *arg)
+{
+    tui_t *t = (tui_t *)arg;
+    tui_draw(t);
+    while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
+        struct pollfd p = { 0, POLLIN, 0 };
+        int r = poll(&p, 1, 500);
+        if (r > 0 && (p.revents & POLLIN)) {
+            unsigned char buf[64];
+            ssize_t n = read(0, buf, sizeof buf);
+            if (n <= 0) break; // the terminal is gone: keep mining, stop drawing
+            int keys[64], runes[64];
+            int m = tui_parse_keys(buf, (int)n, keys, runes, 64);
+            for (int i = 0; i < m; i++)
+                if (tui_key(t, keys[i], runes[i])) {
+                    logf_("stopped from the text interface");
+                    atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
+                }
+        } else if (r > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            break;
+        }
+        if (!atomic_load_explicit(&g_stop, memory_order_relaxed)) tui_draw(t);
+    }
+    return NULL;
+}
+
+// Takes over the terminal (raw keys, alternate screen) and starts the interface thread. Returns 0 when running.
+static int tui_start(void)
+{
+    if (tcgetattr(0, &g_tio_old) != 0) return -1;
+    struct termios raw = g_tio_old;
+    raw.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_oflag &= ~(tcflag_t)(OPOST);
+    raw.c_cflag |= CS8;
+    raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(0, TCSAFLUSH, &raw) != 0) return -1;
+    atomic_store(&g_tio_saved, 1);
+    atexit(tui_restore);
+    const char *s = "\x1b[?1049h\x1b[?25l\x1b[2J";
+    write_all(1, s, strlen(s));
+    static tui_t t;
+    memset(&t, 0, sizeof t);
+    t.ui = cfg;
+    atomic_store_explicit(&g_tui_on, 1, memory_order_relaxed);
+    if (pthread_create(&g_tui_thr, NULL, tui_thread, &t) != 0) {
+        atomic_store_explicit(&g_tui_on, 0, memory_order_relaxed);
+        tui_restore();
+        return -1;
+    }
+    g_tui_started = 1;
+    return 0;
+}
+
+static void tui_stop(void)
+{
+    if (g_tui_started) {
+        pthread_join(g_tui_thr, NULL);
+        g_tui_started = 0;
+    }
+    tui_restore();
+    atomic_store_explicit(&g_tui_on, 0, memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------- main
@@ -3052,14 +5133,20 @@ static void usage(FILE *f)
         "  --dev-fee P            developer fee, percent of each block reward (default 0.5,\n"
         "                         0 = off; $MCA_DEV_FEE)\n"
         "  --var-diff 0|1         per-worker variable difficulty (default 1)\n"
+        "  --backup-nodes LIST    backup node URLs, comma-separated, used in order when the\n"
+        "                         main node is down or not synced ($MCA_BACKUP_NODES)\n"
+        "  --solo 0|1             miners get the network difficulty: blocks only (default 0)\n"
+        "  --tui 0|1              full-screen text interface in a terminal (default 1)\n"
         "  --poll-timeout S       long-poll client timeout seconds (default 70)\n"
         "  --version              print version and exit\n",
         MB_VER);
 }
 
+static atomic_int g_stop_sig = 0; // the signal that asked the bridge to stop, for the log
+
 static void on_signal(int sig)
 {
-    (void)sig;
+    atomic_store_explicit(&g_stop_sig, sig, memory_order_relaxed);
     atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
 }
 
@@ -3070,11 +5157,14 @@ int main(int argc, char **argv)
     char cli_addr[256] = {0};
     char cli_cookie[512] = {0};
     char cli_log[512] = {0};
-    int cli_prom = 0;
+    char cli_backups[2048] = {0};
+    int cli_prom = -1;
     int cli_en2sz = 0;
-    int cli_vardiff = 0;
+    int cli_vardiff = -1;
+    int cli_solo = -1;
+    int cli_tui = -1;
     int cli_poll = 0;
-    double cli_initdiff = 0;
+    double cli_initdiff = -1;
     double cli_devfee = -1;
 
     for (int i = 1; i < argc; i++) {
@@ -3088,7 +5178,10 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--extranonce-size")) cli_en2sz = i + 1 < argc ? atoi(argv[++i]) : 0;
         else if (!strcmp(a, "--init-share-diff")) cli_initdiff = i + 1 < argc ? strtod(argv[++i], NULL) : 0;
         else if (!strcmp(a, "--dev-fee"))    cli_devfee = i + 1 < argc ? strtod(argv[++i], NULL) : 0;
-        else if (!strcmp(a, "--var-diff"))   cli_vardiff = i + 1 < argc ? atoi(argv[++i]) : 0;
+        else if (!strcmp(a, "--var-diff"))   cli_vardiff = i + 1 < argc ? parse_bool(argv[++i]) : 0;
+        else if (!strcmp(a, "--solo"))       cli_solo = i + 1 < argc ? parse_bool(argv[++i]) : 0;
+        else if (!strcmp(a, "--tui"))        cli_tui = i + 1 < argc ? parse_bool(argv[++i]) : 0;
+        else if (!strcmp(a, "--backup-nodes")) snprintf(cli_backups, sizeof cli_backups, "%s", i + 1 < argc ? argv[++i] : "");
         else if (!strcmp(a, "--poll-timeout"))  cli_poll = i + 1 < argc ? atoi(argv[++i]) : 0;
         else if (!strcmp(a, "--version")) {
             printf("mercabridge %s\n", MB_VER);
@@ -3104,36 +5197,59 @@ int main(int argc, char **argv)
     }
 
     // Precedence: static defaults < config file < environment < CLI.
-    if (!cfgfile[0]) { // config.yaml beside the binary, if present.
+    if (cfgfile[0]) {
+        snprintf(g_cfgpath, sizeof g_cfgpath, "%s", cfgfile);
+    } else { // config.yaml beside the binary, if present (it is also where W in the settings writes one)
         char exe[1024];
         ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
         if (el > 0) {
             exe[el] = 0;
             char *sl = strrchr(exe, '/');
             if (sl) {
-                snprintf(cfgfile, sizeof cfgfile, "%s/config.yaml", sl + 1);
+                *sl = 0;
+                snprintf(g_cfgpath, sizeof g_cfgpath, "%.490s/config.yaml", exe);
                 struct stat st;
-                if (stat(cfgfile, &st) != 0) cfgfile[0] = 0;
+                if (stat(g_cfgpath, &st) == 0) snprintf(cfgfile, sizeof cfgfile, "%s", g_cfgpath);
             }
         }
     }
     if (cfgfile[0]) {
-        if (cfg_parse_file(cfgfile) < 0) return 1;
+        struct stat cst;
+        if (stat(cfgfile, &cst) != 0 && errno == ENOENT) // named but not written yet: W in the settings creates it
+            logf_("config file %s does not exist yet: using the defaults (W in the settings writes it)", cfgfile);
+        else if (cfg_parse_file(cfgfile) < 0) return 1;
     }
     cfg_apply_env();
-    if (cli_listen[0])  snprintf(cfg.listen, sizeof cfg.listen, "%s", cli_listen);
+    if (cli_listen[0])  { snprintf(cfg.listen, sizeof cfg.listen, "%s", cli_listen); note_override("listen"); }
     if (cli_addr[0]) {
         snprintf(cfg.payout_address, sizeof cfg.payout_address, "%s", cli_addr);
+        g_secret_in_file[SEC_PAYOUT] = 0;
+        note_override("payout_address");
         fprintf(stderr, "warning: --address is visible in ps output; "
                         "prefer the config file or $MCA_PAYOUT_ADDRESS\n");
     }
-    if (cli_cookie[0])  snprintf(cfg.rpc_cookie, sizeof cfg.rpc_cookie, "%s", cli_cookie);
-    if (cli_prom)       cfg.prom_port = cli_prom;
-    if (cli_en2sz)      cfg.en2sz = cli_en2sz;
-    if (cli_vardiff)    cfg.var_diff = cli_vardiff;
-    if (cli_poll)       cfg.poll_timeout = cli_poll;
-    if (cli_initdiff)   cfg.init_share_diff = cli_initdiff;
-    if (cli_devfee >= 0) cfg.dev_fee = cli_devfee;
+    if (cli_cookie[0])  {
+        snprintf(cfg.rpc_cookie, sizeof cfg.rpc_cookie, "%s", cli_cookie);
+        g_secret_in_file[SEC_COOKIE] = 0;
+        note_override("rpc_cookie");
+    }
+    if (cli_prom >= 0)   { cfg.prom_port = cli_prom; note_override("prom_port"); }
+    if (cli_en2sz)       { cfg.en2sz = cli_en2sz; note_override("extranonce_size"); }
+    if (cli_vardiff >= 0) { cfg.var_diff = cli_vardiff; note_override("var_diff"); }
+    if (cli_solo >= 0)   { cfg.solo_mining = cli_solo; note_override("solo_mining"); }
+    if (cli_tui >= 0)    cfg.tui = cli_tui;
+    if (cli_poll)        { cfg.poll_timeout = cli_poll; note_override("poll_timeout"); }
+    if (cli_initdiff >= 0) { cfg.init_share_diff = cli_initdiff; note_override("init_share_diff"); }
+    if (cli_devfee >= 0) { cfg.dev_fee = cli_devfee; note_override("dev_fee"); }
+    if (cli_backups[0])  { cfg_set_backups(cli_backups); note_override("backup_nodes"); }
+    // environment values for logins were noted by cfg_set_kv; they are not written back to the file
+    for (int i = 0; i < g_noverride; i++) {
+        if (!strcmp(g_override[i], "rpc_user")) g_secret_in_file[SEC_USER] = 0;
+        if (!strcmp(g_override[i], "rpc_pass")) g_secret_in_file[SEC_PASS] = 0;
+        if (!strcmp(g_override[i], "rpc_cookie") || !strcmp(g_override[i], "rpc_cookie_file")) g_secret_in_file[SEC_COOKIE] = 0;
+        if (!strcmp(g_override[i], "payout_address")) g_secret_in_file[SEC_PAYOUT] = 0;
+        if (!strcmp(g_override[i], "rpc_url")) g_secret_in_file[SEC_URL] = 0;
+    }
 
     if (cfg.en2sz < 1 || cfg.en2sz > EN2_MAX) {
         fprintf(stderr, "extranonce size must be 1..%d\n", EN2_MAX);
@@ -3206,7 +5322,42 @@ int main(int argc, char **argv)
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    // A closed terminal or a screen/tmux session that is ended sends SIGHUP: stop cleanly and say so in the log
+    // (unhandled, it ended the bridge without a line anywhere).
+    signal(SIGHUP, on_signal);
+    signal(SIGQUIT, on_signal);
     signal(SIGPIPE, SIG_IGN);
+
+    // Nodes: the main node and the backups, each checked every NODE_PROBE_S s by its own thread. Wait for the
+    // first checks (up to 25 s: a node that does not answer takes up to 15 s) so the bridge starts on a synced
+    // node when there is one.
+    {
+        nodeaddr_t a;
+        char e[120];
+        if (node_parse_url(cfg.rpc_url, &a, e, sizeof e) < 0) {
+            logf_("rpc_url: %s", e);
+            return 2;
+        }
+        nodes_set(cfg.rpc_url, cfg.backup_nodes, cfg.nbackup);
+        for (intptr_t i = 0; i < MAX_NODES; i++) {
+            pthread_t nt;
+            if (pthread_create(&nt, NULL, node_probe_thread, (void *)i) == 0) pthread_detach(nt);
+        }
+        if (cfg.nbackup) logf_("backup nodes: %d, used in order when the main node is down or not synced", cfg.nbackup);
+        for (int t = 0; t < 250 && !atomic_load_explicit(&g_stop, memory_order_relaxed); t++) {
+            node_t nl[MAX_NODES];
+            int act = -1, all = 1;
+            int nn = nodes_copy(nl, &act);
+            for (int i = 0; i < nn; i++)
+                if (!nl[i].checked && !nl[i].bad_url) all = 0;
+            if (act >= 0 && (nl[act].synced || all)) break;
+            usleep(100000);
+        }
+        if (node_active(NULL, NULL) < 0) {
+            logf_("no node is answering (%s%s); will retry after a restart", a.show, cfg.nbackup ? " and the backups" : "");
+            return 2;
+        }
+    }
 
     if (check_address(cfg.payout_address)) return 2;
 
@@ -3234,20 +5385,21 @@ int main(int argc, char **argv)
         }
     }
 
-    // Initial share difficulty: fixed value, or ~1 share per 60/shares_per_min s.
-    if (cfg.init_share_diff <= 0) {
+    // Initial share difficulty: fixed value, or (0 = auto) ~1 share per 60/shares_per_min s at the network rate.
+    {
         double rate = 0;
-        if (fetch_network_rate(&rate) == 0 && rate > 0.0 && cfg.shares_per_min > 0) {
-            // hashes/share = 2^32 * d; shares/s = rate / (2^32 * d).
-            cfg.init_share_diff = 60.0 * rate / (4294967296.0 * cfg.shares_per_min);
-            logf_("network rate %.0f H/s -> init share diff %.3e (~%g shares/min)",
-                  rate, cfg.init_share_diff, cfg.shares_per_min);
-        } else {
-            cfg.init_share_diff = cfg.min_share_diff;
-            logf_("network rate unavailable; init share diff %.3e", cfg.init_share_diff);
+        if (fetch_network_rate(&rate) == 0 && rate > 0.0) {
+            pthread_mutex_lock(&g_statl);
+            g_net_rate = rate;
+            pthread_mutex_unlock(&g_statl);
         }
+        g_init_diff = init_diff_effective();
+        if (cfg.init_share_diff > 0) logf_("init share diff %.3e (fixed)", g_init_diff);
+        else if (rate > 0) logf_("network rate %.0f H/s -> init share diff %.3e (~%g shares/min)", rate, g_init_diff, cfg.shares_per_min);
+        else logf_("network rate unavailable; init share diff %.3e", g_init_diff);
     }
-    if (cfg.init_share_diff < cfg.min_share_diff) cfg.init_share_diff = cfg.min_share_diff;
+    atomic_store_explicit(&g_solo, cfg.solo_mining ? 1 : 0, memory_order_relaxed);
+    if (cfg.solo_mining) logf_("solo difficulty: rigs get the network difficulty and report blocks only");
 
     g_start = time(NULL);
 
@@ -3333,15 +5485,25 @@ int main(int argc, char **argv)
     pthread_create(&pt, NULL, poller_thread, NULL);
     pthread_detach(pt);
 
+    // The text interface, when started in a terminal (under systemd or a pipe: the plain stats table).
+    if (cfg.tui && isatty(0) && isatty(1)) {
+        if (tui_start() == 0) logf_("text interface on (S settings, L log, Q quit)");
+        else logf_("could not take over the terminal; printing the stats table instead");
+    }
+
     event_loop(lfd, pfd);
 
+    tui_stop();
+    int ssig = atomic_load_explicit(&g_stop_sig, memory_order_relaxed);
+    if (ssig == SIGHUP) logf_("stopped: the terminal or screen session it ran in was closed (SIGHUP)");
+    else if (ssig) logf_("stopped by signal %d (%s)", ssig, ssig == SIGTERM ? "SIGTERM, a service stop" : ssig == SIGINT ? "SIGINT, Ctrl-C" : ssig == SIGQUIT ? "SIGQUIT" : "other");
     logf_("shutting down");
     // Close all worker connections.
     pthread_mutex_lock(&g_conl_lock);
     conn_t *c = g_conl;
     while (c) {
         conn_t *nx = c->next;
-        if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+        conn_close_fd(c);
         conn_unlink(c);
         c = nx;
     }

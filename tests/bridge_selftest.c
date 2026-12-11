@@ -268,6 +268,309 @@ static void test_netdiff(void)
     }
 }
 
+
+// 0.4.0: solo difficulty must never turn a block into a "low difficulty" share.
+static void test_solo_margin(void)
+{
+    // down to 0x2000ffff (difficulty 6e-8, 59 steps of 1e-9) and 0x1f7fffff (1.2e-7, 119 steps), where the rounding
+    // is coarse; 0x2100ffff and 0x20ffffff are below 1e-9 (regtest-like) and only use the smallest step
+    static const uint32_t nb[] = { 0x1d11ad7fu, 0x1e0ffff0u, 0x1b0404cbu, 0x1c7fff80u, 0x1e04189cu, 0x2100ffffu,
+                                   0x20ffffffu, 0x1f7fffffu, 0x2000ffffu };
+    for (size_t i = 0; i < sizeof nb / sizeof nb[0]; i++) {
+        u256 net, sh;
+        u256_set_compact(nb[i], &net);
+        char sent[40];   // the difficulty as the miner reads it from mining.set_difficulty
+        snprintf(sent, sizeof sent, "%.9e", solo_diff_for(nb[i]));
+        u256_share_target(strtod(sent, NULL), &sh);
+        char nm[96];
+        snprintf(nm, sizeof nm, "solo: share target at the solo difficulty covers the block target (%08x)", nb[i]);
+        CHECK(nbits_to_diff(nb[i]) < 1e-9 || u256_leq(&net, &sh), nm);
+    }
+    CHECK(solo_diff_for(0x207fffffu) == 1e-9, "solo: regtest difficulty below 1e-9 uses the smallest step");
+}
+
+// Auto-tune: a starting difficulty far too high comes down within seconds, not one window at a time; a rig that is
+// roughly right is left alone; the result is remembered for the rig's next connection.
+static void test_vardiff_fast_start(void)
+{
+    cfg_t keep = cfg;
+    cfg.var_diff = 1;
+    cfg.var_diff_stats = 0;
+    cfg.shares_per_min = 20;
+    cfg.min_share_diff = 1e-6;
+    atomic_store(&g_solo, 0);
+    int sp[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0, "vardiff: socketpair");
+    conn_t *c = conn_new(sp[0], 0);
+    c->authorized = c->subscribed = 1;
+    c->wk = worker_get("vdtest");
+    c->diff = 1e-3;
+
+    c->vd_t0 = time(NULL) - 15; // 5 shares due: too early to judge
+    vardiff_eval(c);
+    CHECK(c->diff == 1e-3, "vardiff: no change before 7 shares were due");
+
+    c->vd_t0 = time(NULL) - 25; // 8.3 due, none came
+    vardiff_eval(c);
+    CHECK(fabs(c->diff - 1e-4) < 1e-12, "vardiff: no shares when 7 were due -> a tenth, without waiting for the window");
+    CHECK(c->wk && fabs(c->wk->tuned_diff - 1e-4) < 1e-12, "vardiff: the tuned difficulty is remembered for the rig");
+    CHECK(c->vd_t0 >= time(NULL) - 1, "vardiff: the clock restarts after a change");
+
+    c->vd_t0 = time(NULL) - 25; // 8.3 due, 3 came: slow but within reason, the ladder decides
+    atomic_store(&c->vd_shares, 3);
+    vardiff_eval(c);
+    CHECK(fabs(c->diff - 1e-4) < 1e-12, "vardiff: 3 of 8 shares is not 'far too few'");
+
+    c->diff = 1e-6; // already at the lowest: stays
+    c->vd_t0 = time(NULL) - 25;
+    atomic_store(&c->vd_shares, 0);
+    vardiff_eval(c);
+    CHECK(c->diff == 1e-6, "vardiff: never below the lowest share difficulty");
+
+    atomic_store(&g_solo, 1); // solo: auto-tune stands still
+    c->diff = 1e-3;
+    c->vd_t0 = time(NULL) - 25;
+    vardiff_eval(c);
+    CHECK(c->diff == 1e-3, "vardiff: off while solo difficulty is on");
+    atomic_store(&g_solo, 0);
+
+    pthread_mutex_lock(&g_conl_lock);
+    conn_unlink(c);
+    pthread_mutex_unlock(&g_conl_lock);
+    close(sp[0]);
+    close(sp[1]);
+    cfg = keep;
+}
+
+static void test_node_url(void)
+{
+    nodeaddr_t a;
+    char e[120];
+    CHECK(node_parse_url("http://127.0.0.1:27776", &a, e, sizeof e) == 0 && !strcmp(a.host, "127.0.0.1") &&
+          a.port == 27776 && !strcmp(a.path, "/") && !a.auth[0] && !strcmp(a.show, "127.0.0.1:27776"),
+          "url: plain http://host:port");
+    CHECK(node_parse_url("10.0.0.5", &a, e, sizeof e) == 0 && a.port == DEFAULT_RPC_PORT, "url: no port = 27776");
+    CHECK(node_parse_url("http://user:pa:ss@node-2.lan:1234/wallet/x", &a, e, sizeof e) == 0 &&
+          !strcmp(a.host, "node-2.lan") && a.port == 1234 && !strcmp(a.path, "/wallet/x") &&
+          !strcmp(a.auth, "Authorization: Basic dXNlcjpwYTpzcw==\r\n") && !strcmp(a.show, "node-2.lan:1234"),
+          "url: login in the URL becomes the node's own Authorization header, not shown");
+    CHECK(node_parse_url("https://h:1", &a, e, sizeof e) < 0, "url: https refused");
+    CHECK(node_parse_url("http://:123", &a, e, sizeof e) < 0, "url: no host refused");
+    CHECK(node_parse_url("http://h:99999", &a, e, sizeof e) < 0, "url: bad port refused");
+    CHECK(node_parse_url("http://h:12x", &a, e, sizeof e) < 0, "url: junk port refused");
+    CHECK(node_parse_url("http://user@h:1", &a, e, sizeof e) < 0, "url: login without a password refused");
+    char m[200];
+    url_masked("http://user:secret@10.0.0.2:27776/", m, sizeof m);
+    CHECK(!strcmp(m, "http://***@10.0.0.2:27776/"), "url: login masked on screen");
+    url_masked("http://10.0.0.2:27776", m, sizeof m);
+    CHECK(!strcmp(m, "http://10.0.0.2:27776"), "url: no login, shown as it is");
+}
+
+static unsigned ver_of(int i) { return g_nodes[i].ver; }
+static void rec(int i, int ok) { node_record(i, ver_of(i), ok, ok, 1.0, 10, 10, 8, "main", ok ? "" : "down"); }
+
+// The failover rules: wait for the main node's first check, leave after 2 failed checks, go back after 3 good.
+static void test_node_failover(void)
+{
+    atomic_store(&g_tui_on, 1); // keep the switch log lines off the test output
+    char backups[MAX_NODES - 1][256] = { "http://127.0.0.1:2" };
+    nodes_set("http://127.0.0.1:1", backups, 1);
+    CHECK(g_nnodes == 2 && g_active == -1, "failover: two nodes, none in use before a check");
+    rec(1, 1);
+    CHECK(g_active == -1, "failover: a synced backup is not used before the main node has been checked");
+    rec(0, 1);
+    CHECK(g_active == 0, "failover: main node used once checked");
+    unsigned gen0 = atomic_load(&g_node_gen);
+    rec(0, 0);
+    CHECK(g_active == 0, "failover: one failed check is not enough to leave");
+    rec(1, 1);
+    rec(0, 0);
+    CHECK(g_active == 1 && atomic_load(&g_node_gen) != gen0, "failover: second failed check -> backup (generation changes)");
+    rec(0, 1);
+    rec(0, 1);
+    CHECK(g_active == 1, "failover: main healthy for 2 checks: still on the backup");
+    rec(0, 1);
+    CHECK(g_active == 0, "failover: main healthy for 3 checks: back to main");
+    node_record(0, ver_of(0) + 1000, 0, 0, 1.0, -1, -1, -1, "", "old");
+    CHECK(g_nodes[0].connected && g_active == 0, "failover: a result for an old URL in the slot is dropped");
+    rec(0, 0);
+    rec(0, 0);
+    rec(1, 0);
+    CHECK(g_active == 1, "failover: stays on the backup when it is the only one left");
+    rec(1, 0);
+    rec(1, 0);
+    CHECK(g_active == 1, "failover: nothing healthy anywhere: keeps the node it has");
+    rec(0, 1);
+    CHECK(g_active == 0, "failover: the backup is failing: the first healthy node is taken at once");
+    // A new list keeps what is known about nodes that stay, and the node in use.
+    char b2[MAX_NODES - 1][256] = { "http://127.0.0.1:3", "http://127.0.0.1:2" };
+    unsigned v2 = g_nodes[1].ver;
+    nodes_set("http://127.0.0.1:1", b2, 2);
+    CHECK(g_nnodes == 3 && g_active == 0 && g_nodes[2].ver == v2 && g_nodes[2].checked && !g_nodes[1].checked,
+          "failover: list change keeps the node in use and the known nodes");
+    char b3[MAX_NODES - 1][256] = { "http://127.0.0.1:3" };
+    nodes_set("http://127.0.0.1:9", b3, 1);
+    CHECK(g_active == -1 && g_nnodes == 2, "failover: main node replaced: nothing in use until checked");
+    char none[MAX_NODES - 1][256] = { "" };
+    nodes_set("http://127.0.0.1:1", none, 0);
+    atomic_store(&g_tui_on, 0);
+}
+
+// Config file: words for booleans, quotes, # comments, YAML lists; and what W writes reads back the same.
+static void test_config(void)
+{
+    cfg_t saved = cfg;
+    char path[] = "/tmp/mb_selftest_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "config: temp file");
+    if (fd < 0) return;
+    const char *text =
+        "# comment\n"
+        "rpc_url: http://127.0.0.1:27776\n"
+        "rpc_pass: \"pa#ss \\\"q\\\"\"   # quoted, with a hash and quotes\n"
+        "rpc_user: bob # inline comment\n"
+        "var_diff: true\n"
+        "solo_mining: yes\n"
+        "tui: off\n"
+        "color: auto\n"
+        "backup_nodes:\n"
+        "  - http://a:b@10.0.0.2:27776   # with a login\n"
+        "  - \"http://10.0.0.3\"\n"
+        "listen = 0.0.0.0:3334\n"
+        "remove_disconnected_from_stats: 1\n"
+        "init_share_diff: auto\n"
+        "payout_address: mcrt1zqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0s2m3gwg\n";
+    CHECK(write(fd, text, strlen(text)) == (ssize_t)strlen(text), "config: written");
+    close(fd);
+    chmod(path, 0600);
+    cfg.var_diff = 0;
+    cfg.tui = 1;
+    CHECK(cfg_parse_file(path) == 0, "config: parses");
+    CHECK(cfg.var_diff == 1, "config: var_diff: true is on (0.3.x read it as 0)");
+    CHECK(cfg.solo_mining == 1 && cfg.tui == 0 && cfg.color == 2 && cfg.remove_disconnected == 1, "config: yes/off/auto/1");
+    CHECK(!strcmp(cfg.rpc_pass, "pa#ss \"q\""), "config: quoted value keeps # and quotes");
+    CHECK(!strcmp(cfg.rpc_user, "bob"), "config: inline comment removed");
+    CHECK(cfg.nbackup == 2 && !strcmp(cfg.backup_nodes[0], "http://a:b@10.0.0.2:27776") &&
+          !strcmp(cfg.backup_nodes[1], "http://10.0.0.3"), "config: backup_nodes YAML list");
+    CHECK(!strcmp(cfg.listen, "0.0.0.0:3334"), "config: key = value with a colon in the value");
+    CHECK(cfg.init_share_diff == 0, "config: init_share_diff auto");
+    {
+        char p2[] = "/tmp/mb_selftest_b_XXXXXX";
+        int f2 = mkstemp(p2);
+        const char *t2 = "rpc_url: http://127.0.0.1:27776\nbackup_nodes: http://a:b@10.0.0.2:27776\n";
+        CHECK(f2 >= 0 && write(f2, t2, strlen(t2)) == (ssize_t)strlen(t2), "config: second temp file");
+        if (f2 >= 0) close(f2);
+        chmod(p2, 0644);
+        cfg_t keep = cfg; // as at startup: defaults (no login) + this file
+        cfg.rpc_user[0] = cfg.rpc_pass[0] = cfg.rpc_cookie[0] = 0;
+        atomic_store(&g_tui_on, 1); // the refusal is logged; keep it off the test output
+        CHECK(cfg_parse_file(p2) < 0, "config: a login in a backup URL needs mode 0600 too");
+        const char *t3 = "rpc_url: http://127.0.0.1:27776\nbackup_nodes: http://10.0.0.2:27776\n";
+        f2 = open(p2, O_WRONLY | O_TRUNC);
+        CHECK(f2 >= 0 && write(f2, t3, strlen(t3)) == (ssize_t)strlen(t3), "config: rewritten");
+        if (f2 >= 0) close(f2);
+        CHECK(cfg_parse_file(p2) == 0, "config: backup URL without a login is fine at 0644");
+        atomic_store(&g_tui_on, 0);
+        cfg = keep;
+        unlink(p2);
+    }
+    cfg_set_backups("[http://10.0.0.7:1, http://10.0.0.8:2]");
+    CHECK(cfg.nbackup == 2 && !strcmp(cfg.backup_nodes[1], "http://10.0.0.8:2"), "config: backup_nodes as [a, b]");
+    cfg_set_backups("http://10.0.0.7:1, http://a:b@10.0.0.2:27776");
+    cfg.shares_per_min = 30;
+
+    char out[] = "/tmp/mb_selftest_out_XXXXXX";
+    int ofd = mkstemp(out);
+    close(ofd);
+    unlink(out);
+    char msg[400];
+    CHECK(cfg_save(&cfg, out, msg, sizeof msg) == 0, "config: save");
+    struct stat st;
+    CHECK(stat(out, &st) == 0 && (st.st_mode & 0777) == 0600, "config: saved file is mode 0600");
+    cfg_t want = cfg;
+    cfg = saved;
+    cfg.nbackup = 0;
+    CHECK(cfg_parse_file(out) == 0, "config: saved file parses");
+    CHECK(!strcmp(cfg.rpc_pass, want.rpc_pass) && !strcmp(cfg.rpc_user, want.rpc_user) &&
+          !strcmp(cfg.rpc_url, want.rpc_url) && !strcmp(cfg.payout_address, want.payout_address),
+          "config: logins and address read back the same");
+    CHECK(cfg.nbackup == 2 && !strcmp(cfg.backup_nodes[1], want.backup_nodes[1]) && cfg.shares_per_min == 30 &&
+          cfg.solo_mining == 1 && cfg.var_diff == 1 && cfg.tui == 0 && cfg.color == 2 &&
+          !strcmp(cfg.listen, "0.0.0.0:3334") && cfg.remove_disconnected == 1,
+          "config: settings read back the same");
+    // A login that came from the environment is not written to the file.
+    g_secret_in_file[SEC_PASS] = 0;
+    CHECK(cfg_save(&cfg, out, msg, sizeof msg) == 0, "config: save again");
+    FILE *f = fopen(out, "r");
+    char body[16384] = {0};
+    if (f) { size_t k = fread(body, 1, sizeof body - 1, f); body[k] = 0; fclose(f); }
+    CHECK(!strstr(body, "pa#ss") && strstr(body, "# rpc_pass: set by the environment"), "config: environment login not written");
+    char bak[600];
+    snprintf(bak, sizeof bak, "%s.bak", out);
+    CHECK(stat(bak, &st) == 0 && (st.st_mode & 0777) == 0600, "config: previous file kept once as .bak (0600)");
+    unlink(out);
+    unlink(bak);
+    unlink(path);
+    memset(g_secret_in_file, 0, sizeof g_secret_in_file);
+    cfg = saved;
+}
+
+// The shipped example must parse, with no unknown keys (copied to a 0600 file: it carries a placeholder login).
+static void test_example_config(void)
+{
+    FILE *in = fopen("contrib/config.example.yaml", "r");
+    if (!in) { printf("skip example config (run from the repo root)\n"); return; }
+    char body[16384];
+    size_t n = fread(body, 1, sizeof body, in);
+    fclose(in);
+    char path[] = "/tmp/mb_selftest_ex_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0 && write(fd, body, n) == (ssize_t)n, "example config: copied");
+    if (fd >= 0) close(fd);
+    cfg_t saved = cfg;
+    int lfd[2];
+    CHECK(pipe(lfd) == 0, "example config: pipe");
+    FILE *old = g_logf;
+    g_logf = fdopen(lfd[1], "w");
+    atomic_store(&g_tui_on, 1);
+    int rc = cfg_parse_file(path);
+    fclose(g_logf);
+    g_logf = old;
+    atomic_store(&g_tui_on, 0);
+    char logbuf[4096] = {0};
+    ssize_t k = read(lfd[0], logbuf, sizeof logbuf - 1);
+    if (k > 0) logbuf[k] = 0;
+    close(lfd[0]);
+    CHECK(rc == 0, "example config: parses");
+    CHECK(!strstr(logbuf, "(ignored)"), "example config: no unknown keys or stray list items");
+    if (strstr(logbuf, "(ignored)")) printf("%s", logbuf);
+    CHECK(cfg.var_diff == 1 && cfg.solo_mining == 0 && cfg.tui == 1 && cfg.color == 2 && cfg.print_stats == 1 &&
+          cfg.dev_fee == 0.5 && !strcmp(cfg.rpc_url, "http://127.0.0.1:27776"), "example config: values");
+    cfg = saved;
+    unlink(path);
+}
+
+static void test_screen(void)
+{
+    sline_t l = {0};
+    sl_add(&l, S_RED, "ab");
+    char o[256];
+    sl_emit(&l, 5, 1, o, sizeof o);
+    CHECK(!strcmp(o, "\x1b[31mab\x1b[0m   "), "screen: colour codes and padding");
+    sl_emit(&l, 1, 1, o, sizeof o);
+    CHECK(!strcmp(o, "\x1b[31ma\x1b[0m"), "screen: cut to width");
+    sl_emit(&l, 5, 0, o, sizeof o);
+    CHECK(!strcmp(o, "ab   "), "screen: no colour codes when colour is off");
+    sl_add(&l, S_NONE, "   ");
+    sl_emit(&l, 0, 0, o, sizeof o);
+    CHECK(!strcmp(o, "ab"), "screen: log lines without trailing spaces");
+    int on[C_N];
+    int n = table_cols(80, on), has_rig = 0, has_miner = 0;
+    for (int i = 0; i < n; i++) { has_rig |= on[i] == C_RIG; has_miner |= on[i] == C_MINER; }
+    CHECK(has_rig && !has_miner && n < C_N, "screen: narrow terminal drops the least useful columns");
+    CHECK(table_cols(0, on) == C_N, "screen: the log gets every column");
+}
+
 int main(void)
 {
     printf("bridge_selftest\n");
@@ -276,6 +579,13 @@ int main(void)
     test_netdiff();
     test_merkle();
     test_coinbase_and_block();
+    test_solo_margin();
+    test_vardiff_fast_start();
+    test_node_url();
+    test_node_failover();
+    test_config();
+    test_example_config();
+    test_screen();
     printf("%s (%d failure%s)\n", g_fails ? "FAIL" : "PASS", g_fails, g_fails == 1 ? "" : "s");
     return g_fails ? 1 : 0;
 }

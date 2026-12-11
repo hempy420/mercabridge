@@ -15,6 +15,8 @@ exposure. No secrets are required.
 | `make robustness` | `tests/robustness_test.sh` | ~2 min | no | Abuse handling: oversize/non-JSON input, bad submit, idle + slow-loris, per-IP cap |
 | `make dialects` | `tests/run_dialect_replay.sh` | ~5 min | no | Miner dialects (kobold, suggest, `d=<diff>`, no-subscribe-params) all still verify real shares |
 | `make loadtest` | `tests/run_loadtest.sh` | ~6 min | no | 500 fake workers x 1 share/s x 5 min against an ASan bridge, no leaks on exit |
+| `make failover` | `tests/run_failover_e2e.sh` | ~2 min | no | Backup nodes: moves to the backup and back (initial sync, node stopped), shares and blocks keep flowing |
+| `make tui-test` | `tests/tui_pty_test.py` | ~1 min | no | The text interface in a pseudo-terminal: screens, colours, settings keys, `W` save, log, quit |
 
 `make test` is the default gate: it needs no node and is the suite CI would
 run. The others are opt-in, longer, or need the real node binary.
@@ -100,19 +102,46 @@ sends random `en2`/`nonce` values, so at the pinned 3e-7 share difficulty the
 overwhelming majority of shares are rejected as invalid (code 23); the load is
 connection, verification-queue and error-handling throughput, not CPU mining.
 
+### `make failover`
+
+Two mock nodes (main and backup), the bridge with the backup given as a YAML
+list, and the CPU test miner. The main node is put into initial block download
+(the mock's `--ibd-file`: `getblocktemplate` fails with -10 and
+`getblockchaininfo` reports `initialblockdownload`), then synced again, then
+stopped, then restarted. Each time the test waits for the bridge to move
+(`mca_node_active`), checks that shares keep being accepted and that blocks
+reach the node in use, that `/readyz` stays 200 on the backup, that the switch
+reasons are logged, and that exactly 4 switches were counted.
+
+### `make tui-test`
+
+Runs the bridge in a pseudo-terminal (150x40) against the mock node with the
+test miner and reads the frames it draws: the title, Node line, rig row with
+miner software and the key line; the SGR colours (green node in use, cyan
+header, reverse-video key line); then `S` settings (help text, node list with
+the backup down), toggling solo difficulty, a refused and then an accepted
+typed value, colours off and back, `W` save (values, list form, mode 0600,
+`.bak`, the login kept because it came from the file), the solo Mode line,
+`L` log (accepted blocks green; the settings changes and no colour codes in
+the log file), and `Q` with the confirm (`N` carries on, `Y` quits, the
+terminal is restored, exit status 0).
+
 ### Sanitizer coverage
 
 - AddressSanitizer + LeakSanitizer: the loadtest runs the bridge under ASan
   (500 connections, ~30k share submits, 5 minutes, clean SIGTERM) with no
   errors and no leaks. The same ASan build also passes the unit selftest and
   the full mock e2e (real MercaHash mining, block acceptance, resubmit
-  handled as stale/duplicate).
-- ThreadSanitizer: could not be completed in the build environment. The TSan
-  runtime aborts at startup with "unexpected memory mapping" for **any**
-  program compiled with `-fsanitize=thread` (including a one-line `main`), a
-  known incompatibility between that kernel/ASLR configuration and the TSan
-  shadow-memory layout. This is an environment limitation, not a bridge
-  defect; the bridge was not race-checked here.
+  handled as stale/duplicate). In 0.4.0 the ASan + UBSan build also passes
+  `make failover` (node probe threads, switching under load).
+- ThreadSanitizer: a program built with `-fsanitize=thread` aborts at startup
+  on this kernel ("unexpected memory mapping") unless address randomisation is
+  off, so the TSan build is run with `setarch $(uname -m) -R`. In 0.4.1 the
+  TSan bridge passes the mock e2e, `make failover`, `make robustness` and the
+  text-interface test with no reports. The first runs reported three races, all
+  fixed in 0.4.1 (see the changelog). Build it with
+  `make -B build/mercabridge CFLAGS="-O1 -g -std=gnu11 -Wall -Wextra -fsanitize=thread"`
+  and run the test scripts directly (rebuild normally afterwards).
 
 ## Notes and honesty
 
