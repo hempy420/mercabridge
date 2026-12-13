@@ -108,6 +108,18 @@ else
 fi
 
 # --- legacy mercaminer: group-swapped merkle_branch (the mock template has 2 transactions) ---
+say "resubmitting a share at once (same job: must be rejected as a duplicate)"
+for _try in 1 2 3 4; do # until the test miner finds a share to send twice
+  DSUM=$("$B/testminer" 127.0.0.1 "$SPORT" "e2e.dup1" 2 15 --resubmit-now)
+  printf '%s' "$DSUM" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["submitted"] >= 2 else 1)' 2>/dev/null && break
+done
+say "dup: $DSUM"
+DDUP=$(printf '%s' "$DSUM" | python3 -c 'import json,sys; print(json.load(sys.stdin)["dup"])' 2>/dev/null || echo 0)
+DSTALE=$(printf '%s' "$DSUM" | python3 -c 'import json,sys; print(json.load(sys.stdin)["stale"])' 2>/dev/null || echo 0)
+if [ "${DDUP:-0}" -ge 1 ]; then ok "share sent twice rejected as duplicate (dup=$DDUP)"
+elif [ "${DSTALE:-0}" -ge 1 ]; then ok "share sent twice landed on a new job (stale=$DSTALE): duplicate path not reached"
+else fail "share sent twice was accepted twice (dup=$DDUP stale=$DSTALE)"; fi
+
 say "mining as mercaminer (legacy merkle_branch form, 2 threads, 20s)"
 MSUM=$("$B/testminer" 127.0.0.1 "$SPORT" "e2e.merca1" 2 20 --mercaminer)
 say "mercaminer: $MSUM"

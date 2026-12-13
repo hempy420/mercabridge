@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.5
+
+- Duplicate shares are now rejected (Stratum error 22, "duplicate share"). The check was there, but its table was
+  never created, so a share sent twice was accepted twice and counted twice in the rig's and the bridge's figures.
+
 ## 0.4.3
 
 - **Standard Stratum miners no longer get "low difficulty" rejects when a

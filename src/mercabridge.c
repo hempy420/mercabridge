@@ -45,7 +45,7 @@
 #include "u256.h"
 #include "json_mini.h"
 
-#define MB_VER "0.4.3"
+#define MB_VER "0.4.5"
 #define MAXTX 512
 #define TXD_MAX (384 * 1024)
 #define BLK_MAX (8 * 1024 * 1024)
@@ -440,6 +440,16 @@ static void seen_free(seen_t *s)
     if (!s) return;
     pthread_mutex_destroy(&s->lock);
     free(s);
+}
+
+// One table per job (about 1.3 MB), created with the job and freed with it. Until 0.4.5 no job ever got one, so
+// seen_add() took every share as new and a share sent again was accepted again.
+static seen_t *seen_new(void)
+{
+    seen_t *s = (seen_t *)calloc(1, sizeof *s);
+    if (!s) return NULL; // fail open: shares are accepted without the duplicate check
+    pthread_mutex_init(&s->lock, NULL);
+    return s;
 }
 
 // Returns 1 (new), 0 (duplicate), -1 (probe exhausted: accept).
@@ -3868,6 +3878,7 @@ static void *poller_thread(void *arg)
             }
             if (tpl_to_job(tpl, j) == 0) {
                 j->refcnt = 1; // ownership ref held by g_cur once published
+                j->seen = seen_new();
                 static uint64_t jobseq; // a new id for every template: a same-tip refresh must not reuse the id of the job it replaces
                 j->seq = ++jobseq;
                 uint8_t h[80];

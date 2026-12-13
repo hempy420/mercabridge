@@ -59,6 +59,7 @@ static char g_host[128];
 static int g_port;
 static char g_user[128];
 static int g_secs;
+static int g_do_resubnow; // --resubmit-now: send the first share again at once (same job: expect dup)
 static int g_do_resubmit, g_do_kobold, g_do_suggest, g_do_nosub, g_do_merca;
 static double g_wdiff = 1e6;
 static int g_nextid = 2;
@@ -367,7 +368,7 @@ static void *miner_thread(void *arg)
         if (g_do_resubmit && !atomic_exchange_explicit(&g_resub, 1, memory_order_relaxed)) {
             // Give the bridge time to rotate to the new job (the block was just
             // accepted), so the identical resubmission lands as stale.
-            for (int i = 0; i < 40 && !g_stop; i++) usleep(100000);
+            for (int i = 0; i < 40 && !g_stop && !g_do_resubnow; i++) usleep(100000);
             snprintf(line, sizeof line,
                      "{\"id\":%d,\"method\":\"mining.submit\",\"params\":[\"%s\",\"%s\",\"%s\",\"%08x\",\"%08x\"]}\n",
                      __sync_fetch_and_add((int *)&g_nextid, 1), g_user, j.id, en2hex, ntime, nonce);
@@ -382,7 +383,7 @@ static void *miner_thread(void *arg)
 int main(int argc, char **argv)
 {
     if (argc < 6) {
-        fprintf(stderr, "usage: %s HOST PORT USER NTHREADS SECS [--resubmit] [--kobold] [--suggest] [--dpw] [--nosubparams] [--mercaminer] [--diff D]\n",
+        fprintf(stderr, "usage: %s HOST PORT USER NTHREADS SECS [--resubmit] [--resubmit-now] [--kobold] [--suggest] [--dpw] [--nosubparams] [--mercaminer] [--diff D]\n",
                 argv[0]);
         return 2;
     }
@@ -393,6 +394,7 @@ int main(int argc, char **argv)
     g_secs = atoi(argv[5]);
     for (int i = 6; i < argc; i++) {
         if (!strcmp(argv[i], "--resubmit")) g_do_resubmit = 1;
+        else if (!strcmp(argv[i], "--resubmit-now")) g_do_resubmit = g_do_resubnow = 1;
         else if (!strcmp(argv[i], "--kobold")) g_do_kobold = 1;
         else if (!strcmp(argv[i], "--suggest")) g_do_suggest = 1;
         else if (!strcmp(argv[i], "--dpw")) g_do_suggest_dpw = 1;
