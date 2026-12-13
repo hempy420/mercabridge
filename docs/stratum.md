@@ -41,6 +41,10 @@ hashrate as `rate * 4294967296` hashes/second in its console table and the
   as in Bitcoin Stratum v1. Exception (since 0.4.3): a miner whose subscribe
   name starts with `mercaminer/` gets them group-reversed, the form mercaminer
   0.8.x and earlier reads. Bridges before 0.4.3 sent every miner that form.
+  mercaminer 0.8.4a and later tells a bridge from a pool by the `"mca"` tag on
+  the subscriptions in the `mining.subscribe` answer: group-reversed from a
+  bridge, raw from anything else. So the tag and the exception are one contract:
+  the exception can only be dropped in a release that also changes the tag.
 - `coinb1` / `coinb2` are hex fragments of the coinbase script. The miner builds
   the final coinbase as `coinb1 || extranonce1 || extranonce2 || coinb2`.
 - The bridge only ever issues `job_id`s from the node's current or previous job.

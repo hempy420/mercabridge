@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.5a
+
+- **Metrics: the worker `ip` label was printed backwards** (`218.100.168.192`
+  for `192.168.100.218`). Fixed. Dashboards that matched on the old reversed
+  value need updating.
+- **The `mercaminer/` merkle_branch exception is now permanent.** mercaminer
+  0.8.4a and later tells a bridge from a pool by the `"mca"` tag on the
+  subscriptions in the `mining.subscribe` answer, and reads the group-swapped
+  form only from a bridge. The tag and the exception are one wire contract:
+  neither may change without the other (noted in the source and
+  `docs/stratum.md`, and checked by the self-test). This replaces the 0.4.3
+  note about removing the exception.
+- Release binary is static again (as 0.4.2 and 0.4.3); the 0.4.5 binary needed glibc 2.38 or newer.
+- No change to mining behaviour. (0.4.4 was not released; its changes are here.)
+
 ## 0.4.5
 
 - Duplicate shares are now rejected (Stratum error 22, "duplicate share"). The check was there, but its table was

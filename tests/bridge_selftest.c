@@ -431,6 +431,13 @@ static void test_stratum_notify_wire(void)
 // Legacy mercaminer gets merkle_branch group-swapped (what it parses); everyone else gets raw order.
 static void test_branch_order_per_agent(void)
 {
+    {
+        struct in_addr a;
+        char ipb[32];
+        inet_pton(AF_INET, "192.168.100.218", &a);
+        ip_to_str(a.s_addr, ipb, sizeof ipb);
+        CHECK(!strcmp(ipb, "192.168.100.218"), "prom: worker ip label prints first octet first");
+    }
     CHECK(branch_swapped_for_agent("mercaminer/0.8.3"), "branch_agent: mercaminer/0.8.3 gets swapped form");
     CHECK(branch_swapped_for_agent("MercaMiner/0.7.2"), "branch_agent: match ignores case");
     CHECK(!branch_swapped_for_agent("hoo_gpu/1.5.1"), "branch_agent: hoo_gpu gets raw form");
@@ -462,6 +469,14 @@ static void test_branch_order_per_agent(void)
     ssize_t n = recv(sp[1], buf, sizeof buf - 1, MSG_DONTWAIT);
     CHECK(n > 0 && strstr(buf, "\"04030201080706050c0b0a09100f0e0d14131211181716151c1b1a19201f1e1d\"") != NULL,
           "branch_agent: legacy mercaminer connection gets group-swapped merkle_branch");
+    // The subscribe answer's "mca" tag is what mercaminer keys the swapped form on.
+    c->swap_branch = 0;
+    handle_object(c, "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"mercaminer/0.8.4a\"]}");
+    memset(buf, 0, sizeof buf);
+    n = recv(sp[1], buf, sizeof buf - 1, MSG_DONTWAIT);
+    CHECK(n > 0 && strstr(buf, "[[[\"mining.set_difficulty\",\"mca\"],[\"mining.notify\",\"mca\"]],") != NULL,
+          "branch_agent: subscribe answer carries the \"mca\" tag mercaminer detects a bridge by");
+    CHECK(c->swap_branch == 1, "branch_agent: subscribe as mercaminer/ sets the swapped form");
     pthread_mutex_lock(&g_conl_lock);
     conn_unlink(c);
     pthread_mutex_unlock(&g_conl_lock);

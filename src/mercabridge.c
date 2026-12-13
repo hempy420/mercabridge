@@ -45,7 +45,7 @@
 #include "u256.h"
 #include "json_mini.h"
 
-#define MB_VER "0.4.5"
+#define MB_VER "0.4.5a"
 #define MAXTX 512
 #define TXD_MAX (384 * 1024)
 #define BLK_MAX (8 * 1024 * 1024)
@@ -2270,9 +2270,16 @@ static void vardiff_eval(conn_t *c)
 
 // ---------------------------------------------------------------- handlers
 
+// Dotted form of an IPv4 address held in network byte order (sin_addr.s_addr), first octet first.
+static void ip_to_str(uint32_t ip_net, char *out, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)&ip_net;
+    snprintf(out, n, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+
 // Which miners get merkle_branch in the old group-swapped form (see push_job). Standard Stratum v1
 // miners (hoo_gpu, hoo_cpu, cpuminer-opt, ...) need the raw form, or every job whose block holds a
-// transaction gives "low difficulty" shares. Remove this once mercaminer parses the raw form.
+// transaction gives "low difficulty" shares. Permanent: see the "mca" tag note in handle_subscribe.
 static int branch_swapped_for_agent(const char *agent)
 {
     return agent && !strncasecmp(agent, "mercaminer/", 11);
@@ -2303,6 +2310,10 @@ static void handle_subscribe(conn_t *c, const char *rid, jnode *root)
     atomic_store_explicit(&c->vd_shares, 0, memory_order_relaxed);
     // Nested result: [ [subscriptions], "<en1hex>", <en2sz> ]. The miner reads res[1]
     // as the extranonce1 hex string and res[2] as the extranonce2 size (bytes).
+    // WIRE CONTRACT: the "mca" subscription tag is how mercaminer (0.8.4a on) recognises a
+    // mercabridge and reads merkle_branch group-swapped; from anything else it reads raw.
+    // The tag and the mercaminer/ exception (branch_swapped_for_agent) must change together:
+    // drop the exception only in a release that also changes this tag.
     char line[512];
     snprintf(line, sizeof line,
              "{\"id\":%s,\"result\":[[[\"mining.set_difficulty\",\"mca\"],[\"mining.notify\",\"mca\"]],"
@@ -3481,8 +3492,7 @@ static void prom_render(char *buf, size_t cap, size_t *outn)
     char ip[32];
     for (int i = 0; i < nwk; i++) {
         worker_t *w = wklist[i];
-        snprintf(ip, sizeof ip, "%u.%u.%u.%u",
-                 (w->ip >> 24) & 255, (w->ip >> 16) & 255, (w->ip >> 8) & 255, w->ip & 255);
+        ip_to_str(w->ip, ip, sizeof ip);
         int active = (now - w->last_active <= 60) ? 1 : 0;
         PROM("mca_worker_active{worker=\"%s\",wallet=\"%s\",ip=\"%s\"} %d\n",
              w->label, w->wallet[0] ? w->wallet : "-", ip, active);
